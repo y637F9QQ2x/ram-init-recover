@@ -92,6 +92,7 @@ CLASS_ATTRIBUTES = {
                                       "address_size", "endianness", "entry_point", "session_data", "memory_map",
                                       "parent_view", "address_comments"],
     ("typeparser.py", "BasicTypeParserResult"): ["types", "variables", "functions"],
+    ("types.py", "StructureMember"): ["type", "name", "offset"],
     ("binaryview.py", "Segment"): ["start", "end", "executable", "readable", "writable", "data_length"],
     ("binaryview.py", "Section"): ["name", "start", "end", "semantics"],
     ("binaryview.py", "MemoryMap"): ["regions", "is_activated"],

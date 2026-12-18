@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import random
+import struct
 
 import pytest
 
 import lzenc
-from ram_init_recover.core import lz
+from ram_init_recover.core import armlink, lz, recover
 from ram_init_recover.core.errors import AnalysisCancelled, LimitError, ParseError
 from ram_init_recover.core.image import MemoryImage, Region
 from ram_init_recover.core.model import (ARMLINK, BACKED, BUDGET, COPY, FAILED, LZ_COMPLEX, LZ_RLE, NULL, OK,
-                                         SKIPPED, TOO_LARGE, ZERO, Budget, InitEntry, InitTable)
+                                         SKIPPED, TOO_LARGE, ZERO, AnalysisOptions, Budget, InitEntry, InitTable)
 from ram_init_recover.core.reader import ByteReader
 
 CAP = 1 << 24
@@ -306,3 +307,92 @@ def test_comparing_large_destinations_polls_for_cancellation(monkeypatch):
 
     with pytest.raises(AnalysisCancelled):
         lz.load_payloads(table, image, Budget(), max_region=1 << 20, should_cancel=cancel)
+
+
+# --------------------------------------------------------------------------- work spent on entries that fail
+
+
+def _counting(monkeypatch, name: str) -> list:
+    """Count the calls of the decoder ``name`` (the real decoder still runs)."""
+    calls = []
+    real = getattr(lz, name)
+
+    def wrapper(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(lz, name, wrapper)
+    return calls
+
+
+def test_streams_that_fail_to_decode_spend_the_output_budget(monkeypatch):
+    size = 0x10000
+    stream = bytes([0x01, 0xFF]) * (size // 255 + 1)  # 255 zeros per token: the last token overshoots the size
+    image = MemoryImage([Region(0x1000, stream)])
+    calls = _counting(monkeypatch, "decode_rle")
+    budget = Budget(output=4 * size)
+    entries = lz.load_payloads(_table(*(_entry(i, LZ_RLE, 0x1000, size) for i in range(8))), image, budget,
+                               max_region=1 << 20).entries
+    assert [e.status for e in entries] == [FAILED] * 4 + [BUDGET] * 4
+    assert "more than" in entries[0].note and "output" in entries[4].note
+    assert len(calls) == 4 and budget.spent == "output"  # every attempt is charged, failed or not
+    missing = lz.load_payloads(_table(_entry(0, LZ_RLE, 0x9000, size)), image, Budget(output=0),
+                               max_region=1 << 20).entries[0]
+    assert missing.status == FAILED and "not in the file" in missing.note  # nothing to decode: nothing spent
+    assert len(calls) == 4
+
+
+def test_a_table_of_failing_streams_ends_at_the_default_output_budget(monkeypatch):
+    base, size, count = 0x08000000, 64 << 20, 8
+    flash = bytearray(0x10010)
+    flash[0x100:0x102] = bytes([0x70, 0x47])  # BX LR, named __decompress1 below
+    rows = b"".join(struct.pack("<4I", base + 0x10000, 0x20000000 + 0x100 * i, size, base + 0x101)
+                    for i in range(count))
+    flash[0x1000:0x1000 + len(rows)] = rows
+    flash[0x10000:0x10003] = bytes([0x00, 0x00, 0x00])  # literal count of zero: fails at its first token
+    image = MemoryImage([Region(base, bytes(flash), executable=True)])
+    calls = _counting(monkeypatch, "decode_rle")
+    recovery = recover.analyze(image, symbols={"Region$$Table$$Base": [base + 0x1000],
+                                               "Region$$Table$$Limit": [base + 0x1000 + len(rows)]},
+                               name_at=lambda addr: "__decompress1" if addr & ~1 == base + 0x100 else None,
+                               entries=[], default_thumb=True, options=AnalysisOptions(max_region=size))
+    allowed = Budget().output // size
+    assert [e.status for e in recovery.entries] == [FAILED] * allowed + [BUDGET] * (count - allowed)
+    assert "output" in recovery.budget_note and len(calls) <= allowed
+
+
+def test_backed_destinations_compared_spend_the_output_budget():
+    ram, size = 0x20000000, 0x1000
+    image = MemoryImage([Region(ram, bytes(size), writable=True)])
+    budget = Budget(output=4 * size)
+    table = _table(*(InitEntry(ARMLINK, 0x100, i, 0x100 + 16 * i, ZERO, 0x201, None, ram, size, status=BACKED)
+                     for i in range(16)))
+    entries = lz.load_payloads(table, image, budget, max_region=1 << 20).entries
+    assert [e.status for e in entries] == [BACKED] * 4 + [BUDGET] * 12
+    assert "output" in entries[4].note and budget.spent == "output"
+    packed = lzenc.encode_a(b"abcd" * 8)
+    loaded = MemoryImage([Region(0x1000, packed), Region(ram, b"abcd" * 8, writable=True)])
+    (entry,) = lz.load_payloads(_table(_backed(0, LZ_RLE, 0x1000, 32)), loaded, Budget(output=40),
+                                max_region=1 << 20).entries
+    assert entry.status == BUDGET  # decoding took 32 of the 40 bytes; comparing the 32 bytes is refused
+    (entry,) = lz.load_payloads(_table(_backed(0, LZ_RLE, 0x1000, 32)), loaded, Budget(output=16),
+                                max_region=1 << 20).entries
+    assert entry.status == BUDGET and entry.data is None  # the decode itself is refused
+
+
+def test_a_flood_of_backed_entries_ends_at_the_default_output_budget():
+    base, ram, size = 0x08000000, 0x20000000, 64 << 20
+    flash = bytearray(0x1000 + 16 * armlink.MAX_ENTRIES)
+    flash[0x100:0x102] = bytes([0x70, 0x47])  # BX LR, named __scatterload_zeroinit below
+    rows = struct.pack("<4I", 0, ram, size, base + 0x101) * armlink.MAX_ENTRIES
+    flash[0x1000:] = rows
+    image = MemoryImage([Region(base, bytes(flash), executable=True), Region(ram, bytes(size), writable=True)])
+    recovery = recover.analyze(image, symbols={"Region$$Table$$Base": [base + 0x1000],
+                                               "Region$$Table$$Limit": [base + 0x1000 + len(rows)]},
+                               name_at=lambda addr: "__scatterload_zeroinit" if addr & ~1 == base + 0x100 else None,
+                               entries=[], default_thumb=True, options=AnalysisOptions(max_region=size))
+    statuses = [e.status for e in recovery.entries]
+    allowed = Budget().output // size
+    assert len(statuses) == armlink.MAX_ENTRIES and statuses.count(BACKED) <= allowed
+    assert statuses == [BACKED] * statuses.count(BACKED) + [BUDGET] * (len(statuses) - statuses.count(BACKED))
+    assert "output" in recovery.budget_note and not recovery.applicable

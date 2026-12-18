@@ -15,7 +15,8 @@ off); nothing of it is committed:
 view maps it, with its load images at their load addresses.  ``symbols`` is
 optional.  Every expected range must be recovered with exactly these bytes
 (zero-filled ranges included), and nothing else may be applied: the sidecar
-lists every range the startup code writes.
+lists every range the startup code writes.  A sidecar may be saved with or
+without a UTF-8 byte order mark (Windows PowerShell 5.1 writes one).
 """
 
 from __future__ import annotations
@@ -36,11 +37,16 @@ SUFFIXES = (".bin", ".elf", ".axf", ".out")
 CASES = sorted(p for p in Path(SAMPLES).iterdir() if p.suffix.lower() in SUFFIXES) \
     if SAMPLES and Path(SAMPLES).is_dir() else []
 
-pytestmark = pytest.mark.skipif(not SAMPLES, reason="set RAM_INIT_RECOVER_SAMPLES to a directory of samples")
+needs_samples = pytest.mark.skipif(not SAMPLES, reason="set RAM_INIT_RECOVER_SAMPLES to a directory of samples")
 
 
 def _number(value) -> int:
     return int(value, 0) if isinstance(value, str) else int(value)
+
+
+def _sidecar(path: Path) -> dict:
+    """The ``<name>.json`` beside ``path``, UTF-8 with or without a byte order mark."""
+    return json.loads(path.with_suffix(".json").read_text(encoding="utf-8-sig"))
 
 
 def _image(path: Path, sidecar: dict) -> MemoryImage:
@@ -51,13 +57,22 @@ def _image(path: Path, sidecar: dict) -> MemoryImage:
     return MemoryImage(regions, unbacked=unbacked)
 
 
+def test_sidecars_are_read_with_or_without_a_byte_order_mark(tmp_path):
+    expected = {"base": "0x08000000", "expected": []}
+    for name, prefix in (("plain", b""), ("bom", bytes([0xEF, 0xBB, 0xBF]))):
+        (tmp_path / f"{name}.json").write_bytes(prefix + json.dumps(expected).encode("utf-8"))
+        assert _sidecar(tmp_path / f"{name}.bin") == expected
+
+
+@needs_samples
 def test_the_sample_directory_holds_samples():
     assert CASES, f"no {', '.join(SUFFIXES)} files in {SAMPLES}"
 
 
+@needs_samples
 @pytest.mark.parametrize("path", CASES, ids=[p.name for p in CASES])
 def test_sample_ram_matches(path):
-    sidecar = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+    sidecar = _sidecar(path)
     image = _image(path, sidecar)
     symbols = {name: [_number(value)] for name, value in sidecar.get("symbols", {}).items()}
     thumb = "thumb" in str(sidecar.get("platform", "thumb2"))

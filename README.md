@@ -33,7 +33,8 @@ visible in the linear view and can be typed, and pointers stored in initialized 
   of an image built with RW data compression).
 - Init routines without symbols are recognized from their instructions (Thumb-2, ARMv6-M Thumb, where masks are
   taken with shift pairs, and A32 code); the table and the routines it recognizes this way are named and typed
-  (`ScatterloadEntry`, `IarInitRecord`).
+  (`ScatterloadEntry`, `IarInitRecord`). A type of that name the view already has is used when it has the same
+  members at the same offsets and widths; otherwise it is kept, the table is left untyped and the log says so.
 - Strict validation before anything is written: a copy needs its source in the file, compressed data must
   decode to exactly the entry size, destinations that overlap read-only file data are refused, and unrecognized
   or unsupported entries are reported, never guessed.
@@ -205,14 +206,16 @@ repository: `tests/fwgen.py` assembles the synthetic images (startup code, init 
 expected RAM) from the instruction encodings, and `tests/lzenc.py` holds independent encoders for both
 compression formats, so decoding is checked against a second reading of the formats. A seeded fuzz test runs at
 least 2000 inputs per parser and per analysis entry point (mutated images split into regions, mutated linker
-symbols, and structured floods), and the hostile-input tests check that floods of overlapping candidate tables
-finish within a time bound and stop soon after a cancel request. Tests that need something outside the
-repository are skipped unless an environment variable turns them on:
+symbols, and structured floods). By default the hostile-input tests check the work bound functionally: floods of
+overlapping candidate tables, decode attempts and destination comparisons end at the work budget (with its note in
+the report), the analysis polls for cancellation many times and raises on a cancel request. Their CPU-time
+bounds are asserted only when `RAM_INIT_RECOVER_PERF` is `1`. Tests that need something outside the repository
+are skipped unless an environment variable turns them on:
 
 | Variable | Effect |
 |---|---|
 | `RAM_INIT_RECOVER_SAMPLES` | A directory of `<name>.bin` images (or ELF files: `.elf`, `.axf`, `.out`) with `<name>.json` sidecars (base address of a `.bin`, platform, optional symbols and every RAM range the startup code writes, with its SHA-256): checks that exactly these ranges are recovered with these bytes. Prepare the sidecars locally from a map file or a build without data compression; do not commit images. |
-| `RAM_INIT_RECOVER_PERF` | `1`: times a full analysis of a 64 MiB synthetic image. |
+| `RAM_INIT_RECOVER_PERF` | `1`: times a full analysis of a 64 MiB synthetic image, and asserts the CPU-time bounds of the hostile-input floods (total time, time between two cancellation polls and from a cancel request to the stop) and of the fuzz tests. Without it the 64 MiB timing is skipped, and the hostile-input and fuzz tests still run and check their results. |
 | `BN_PYTHON_API` | Binary Ninja's `python` directory: the API conformance test compares the stub with its sources (the usual install locations are tried without it). |
 
 ## License

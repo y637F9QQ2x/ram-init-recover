@@ -7,10 +7,10 @@ import pytest
 import fwgen
 from fwgen import A32, T16, T32, Asm, a32_ldr, copy_routine, h16, h32, lz_routine, null_routine, thumb_ldr, w32, \
     zero_routine
-from ram_init_recover.core import insn
+from ram_init_recover.core import insn, recover
 from ram_init_recover.core.errors import LimitError, ParseError
 from ram_init_recover.core.image import MemoryImage, Region
-from ram_init_recover.core.model import Budget
+from ram_init_recover.core.model import AnalysisOptions, Budget
 
 BASE = 0x08000000
 
@@ -412,3 +412,46 @@ def test_the_reference_index_reads_code_only_and_charges_it():
                               bytes(0x40), executable=True)])
     assert sorted(k for _a, _t, k in insn.ReferenceIndex(a32, thumb=False).refs(BASE + 0x40)) == ["adr", "load"]
     assert insn.ReferenceIndex(a32, thumb=True, arm=False).refs(BASE + 0x40) == []
+
+
+# --------------------------------------------------------------------------- code fragments of 1 to 3 bytes
+
+#: Fragment contents: zeros, a T16 literal load, the first halfword of a T32 literal load, an A32 literal load.
+FRAGMENTS = (bytes(3), h16(0x4801) + b"\x00", h16(0xF85F) + b"\x00", w32(0xE59F0008)[:3])
+
+
+@pytest.mark.parametrize("size", [1, 2, 3])
+@pytest.mark.parametrize("align", [0, 1, 2, 3])
+def test_code_fragments_of_1_to_3_bytes_are_read_at_every_alignment(align, size):
+    start = BASE + 0x100 + align
+    for fill in FRAGMENTS:
+        image = MemoryImage([Region(start, fill[:size], executable=True)])
+        for thumb, arm in ((True, True), (True, False), (False, True)):
+            index = insn.ReferenceIndex(image, thumb=thumb, arm=arm, budget=Budget())
+            for target in range(start - 8, start + 16):
+                refs = index.refs(target)
+                assert all(start <= addr < start + size and kind == "load" for addr, _t, kind in refs)
+        for addr in range(start - 4, start + 4):
+            for thumb in (True, False):
+                assert insn.dispatches(image, addr, thumb, through_entry=False, budget=Budget()) is False
+
+
+def test_fragments_left_by_overlap_trimming_are_read():
+    code = h16(0x4801) * 0x80 + b"\x00"  # [0x1000, 0x1101)
+    image = MemoryImage([Region(0x1000, code, executable=True), Region(0x1100, b"\x01\x48\x00", executable=True)])
+    assert [(r.start, len(r.data)) for r in image.regions] == [(0x1000, 0x101), (0x1101, 2)]
+    index = insn.ReferenceIndex(image, thumb=True, arm=True, budget=Budget())
+    assert (0x1000, True, "load") in index.refs(0x1008)  # LDR r0, [pc, #4] at 0x1000
+    assert all(isinstance(index.refs(target), list) for target in range(0x10F0, 0x1110))
+
+
+def test_a_tiny_unaligned_code_fragment_does_not_hide_an_a32_table():
+    fw = fwgen.armlink_firmware(style="a32")
+    plain = recover.analyze(fw.image(), symbols={}, name_at=None, entries=[], default_thumb=False,
+                            options=AnalysisOptions())
+    for start, data in ((0x08000445, b"\x00\x00"), (0x08000446, b"\x00"), (0x08000447, b"\x9f\xe5\x00")):
+        recovery = recover.analyze(fw.image([Region(start, data, True, False, True)]), symbols={}, name_at=None,
+                                   entries=[], default_thumb=False, options=AnalysisOptions())
+        assert len(recovery.tables) == len(plain.tables) == 1
+        assert len(recovery.applicable) == len(plain.applicable) == 3
+        assert fwgen.ram_after(recovery, fw) == fw.ram()

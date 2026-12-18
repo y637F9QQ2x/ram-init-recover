@@ -13,7 +13,7 @@ random mutations.  Results must be JSON-serializable; a CPU-time bound
 (``time.process_time``, which other processes competing for the CPU do not
 perturb) per input (:data:`SECONDS_PER_INPUT`) and per target catches
 algorithmic blow-ups (not a benchmark); it is asserted only when
-``RAM_INIT_RECOVER_PERF`` is set, since shared CI runners are too slow for it.
+``RAM_INIT_RECOVER_PERF`` is ``1``, since shared CI runners are too slow for it.
 """
 
 from __future__ import annotations
@@ -88,11 +88,11 @@ def _run(target: Callable[[random.Random], object], seed: int) -> None:
         except (ParseError, LimitError):
             result = None
         spent = time.process_time() - began
-        if os.environ.get("RAM_INIT_RECOVER_PERF"):  # opt-in: timing bounds are machine-dependent
+        if os.environ.get("RAM_INIT_RECOVER_PERF") == "1":  # opt-in: timing bounds are machine-dependent
             assert spent < SECONDS_PER_INPUT
         json.dumps(result)
     total = time.process_time() - started
-    if os.environ.get("RAM_INIT_RECOVER_PERF"):  # opt-in: timing bounds are machine-dependent
+    if os.environ.get("RAM_INIT_RECOVER_PERF") == "1":  # opt-in: timing bounds are machine-dependent
         assert total < SECONDS_PER_TARGET
 
 
@@ -194,6 +194,60 @@ def test_fuzz_instruction_scans():
     _run(target, 14)
 
 
+#: Encodings the reference index and the walk look for: T16 literal load and ADR, the first halfwords of T32
+#: literal loads and ADRs, A32 literal load and ADR bytes, and a BLX r3.
+_CODE_BITS = (b"\x01\x48", b"\x02\xa0", b"\x5f\xf8", b"\x0f\xf2", b"\xaf\xf2", b"\x08\x00\x9f\xe5",
+              b"\x04\x00\x8f\xe2", b"\x98\x47", b"\xd8\x68")
+
+
+def test_fuzz_tiny_executable_fragments():
+    """Code regions of 1 to 7 bytes at every alignment, alone, adjacent or overlapping (overlap trimming leaves
+    such fragments), read by the reference index, the walk, the feature scans and a whole A32 analysis."""
+    a32 = fwgen.armlink_firmware(style="a32")
+
+    def fragment(rng: random.Random) -> bytes:
+        size = rng.randint(1, 7)
+        if rng.random() < 0.6:
+            stream = b"".join(rng.choice(_CODE_BITS) for _ in range(4))
+            at = rng.randrange(0, 4)
+            return stream[at:at + size]
+        return bytes(rng.randrange(256) for _ in range(size))
+
+    def target(rng):
+        near = a32.end + rng.randrange(0, 0x100) if rng.random() < 0.3 else 0x08001000 + rng.randrange(0, 4)
+        cursor = near
+        regions = []
+        for _ in range(rng.randint(1, 6)):
+            data = fragment(rng)
+            start = rng.choice((cursor, cursor, cursor + rng.randint(1, 3), max(0, cursor - rng.randint(1, 3))))
+            regions.append(Region(start, data, True, rng.random() < 0.2, rng.random() < 0.9))
+            cursor = start + len(data)
+        image = MemoryImage(regions)
+        for region in image.regions:
+            assert len(region.data) >= 1
+        out = []
+        index = insn.ReferenceIndex(image, thumb=rng.random() < 0.8, arm=rng.random() < 0.8,
+                                    budget=Budget(scanned=rng.choice((1 << 20, 1 << 20, 1 << 20, 4))))
+        for _ in range(4):
+            addr = near + rng.randrange(-8, 24)
+            thumb = rng.random() < 0.5
+            out.append([list(ref) for ref in index.refs(addr)])
+            out.append(insn.dispatches(image, addr, thumb, through_entry=rng.random() < 0.5, budget=Budget()))
+            try:
+                out.append(sorted(insn.features(image, addr, thumb, budget=Budget())))
+                loads, adrs = insn.routine_refs(image, addr, thumb, budget=Budget())
+                out.append([[list(x) for x in loads], [list(x) for x in adrs]])
+            except ParseError:
+                out.append(None)
+        if rng.random() < 0.08:
+            recovery = recover.analyze(a32.image(regions), symbols={}, name_at=None, entries=[],
+                                       default_thumb=rng.random() < 0.3, options=AnalysisOptions())
+            out.append([[e.kind, e.status, e.dst, e.size] for e in recovery.entries] + list(recovery.warnings))
+        return out
+
+    _run(target, 27)
+
+
 def test_fuzz_gnu_startup():
     images = [fwgen.gnu_firmware(order=order) for order in fwgen.GNU_ORDERS]
 
@@ -212,6 +266,28 @@ def test_fuzz_gnu_startup():
         return _summary(table) + warnings + notes + [_summary(t) for t in tables]
 
     _run(target, 15)
+
+
+def test_fuzz_gnu_symbol_families_mixed():
+    """Several symbol families at once, drawn from a few addresses (linker scripts alias the families): each range
+    is listed once, tables are not empty and their entries are numbered from zero."""
+    fw = fwgen.gnu_firmware(order="st_new")
+    image = fw.image(unbacked=[(RAM, RAM + 0x400)])
+    pool = (fw.labels["data_init"], RAM, RAM + 0x40, RAM + 0x60, RAM + 0x180, 0x30000000)
+    names = [name for _label, family in gcc.FAMILIES for name in family]
+
+    def target(rng):
+        symbols = {name: [rng.choice(pool) if rng.random() < 0.95 else rng.randrange(1 << 32)
+                          for _ in range(rng.choice((1, 1, 1, 1, 2)))]
+                   for name in names if rng.random() < 0.6}
+        tables, warnings = gcc.from_symbols(symbols, image, max_region=1 << 16)
+        keys = [(e.kind, e.src, e.dst, e.size) for t in tables for e in t.entries]
+        assert len(keys) == len(set(keys)) and all(t.entries for t in tables)
+        assert all([e.index for e in t.entries] == list(range(len(t.entries))) for t in tables)
+        assert all(t.anchor.startswith("symbols ") for t in tables)
+        return [_summary(t) for t in tables] + warnings
+
+    _run(target, 28)
 
 
 def test_fuzz_anchor_scan():

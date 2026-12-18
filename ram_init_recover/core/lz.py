@@ -184,27 +184,37 @@ def _load(entry: InitEntry, image: MemoryImage, budget: Budget, max_region: int,
         except LimitError as exc:
             return dataclasses.replace(entry, status=BUDGET, note=str(exc))
         return dataclasses.replace(entry, data=image.read(entry.src, entry.size), packed_size=entry.size)
-    left = budget.left("output")
+    if image.region_at(entry.src) is None:
+        return dataclasses.replace(entry, status=FAILED, note=f"decoding failed: the stream at {entry.src:#x} is not "
+                                                              "in the file")
     try:
-        if entry.size > left:
-            budget.take("output", entry.size, entry.src)  # refused: spends the budget and raises
-        reader = image.view(entry.src, max_packed_size(entry.size))
-        data, consumed = decode(entry.kind, reader, entry.size, min(max_region, left), should_cancel)
+        # The output is reserved before any work, and a stream that fails to decode keeps its reservation: every
+        # attempt spends the budget, so streams that decode almost all the way cannot repeat the work unbounded.
         budget.take("output", entry.size, entry.src)
     except LimitError as exc:
         return dataclasses.replace(entry, status=BUDGET, note=str(exc))
+    try:  # the size is at most max_region (checked above), so the decoder's own cap never refuses it
+        reader = image.view(entry.src, max_packed_size(entry.size))
+        data, consumed = decode(entry.kind, reader, entry.size, max_region, should_cancel)
     except ParseError as exc:
         return dataclasses.replace(entry, status=FAILED, note=f"decoding failed: {exc}")
     return dataclasses.replace(entry, data=data, packed_size=consumed)
 
 
-def _same_bytes(image: MemoryImage, addr: int, expected: Optional[bytes], size: int, should_cancel: Cancel) -> bool:
-    """The file bytes at ``[addr, addr + size)`` equal ``expected`` (zeros when ``None``), compared in windows."""
+def _same_bytes(image: MemoryImage, addr: int, expected: Optional[bytes], size: int, budget: Budget,
+                should_cancel: Cancel) -> bool:
+    """The file bytes at ``[addr, addr + size)`` equal ``expected`` (zeros when ``None``), compared in windows.
+
+    Each window compared is charged to the ``output`` budget first, so the
+    bytes compared over one analysis are bounded as the bytes decoded are;
+    a spent budget raises :class:`~.errors.LimitError`.
+    """
     if not image.is_backed(addr, size):
         return False
     for offset in range(0, size, COMPARE_WINDOW):
         _poll(should_cancel)
         count = min(COMPARE_WINDOW, size - offset)
+        budget.take("output", count, addr + offset)
         have = image.read(addr + offset, count)
         want = bytes(count) if expected is None else expected[offset:offset + count]
         if have != want:
@@ -220,19 +230,27 @@ def _resolve_backed(entry: InitEntry, image: MemoryImage, budget: Budget, max_re
     file holds there: the start values of an uncompressed image (nothing to
     do), but the compressed stream of an image built with RW data
     compression.  The entry's payload is loaded and compared; only bytes that
-    differ make it applicable.
+    differ make it applicable.  Loading and comparing both spend the
+    ``output`` budget; an entry the spent budget leaves unchecked gets the
+    ``budget`` status.
     """
     if entry.kind == ZERO:
         data: Optional[bytes] = None
     elif entry.kind in PAYLOAD_KINDS:
         loaded = _load(dataclasses.replace(entry, status=OK), image, budget, max_region, should_cancel)
+        if loaded.status == BUDGET:
+            return dataclasses.replace(entry, status=BUDGET, note=loaded.note)
         if loaded.status != OK:
             return entry
         data = loaded.data
         entry = dataclasses.replace(entry, packed_size=loaded.packed_size)
     else:
         return entry
-    if _same_bytes(image, entry.dst, data, entry.size, should_cancel):
+    try:
+        same = _same_bytes(image, entry.dst, data, entry.size, budget, should_cancel)
+    except LimitError as exc:
+        return dataclasses.replace(entry, status=BUDGET, note=str(exc))
+    if same:
         return entry
     return dataclasses.replace(entry, status=OK, data=data,
                                note="the file holds other bytes at the destination; these replace them")

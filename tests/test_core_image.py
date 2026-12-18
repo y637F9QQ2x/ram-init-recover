@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import random
+
 import pytest
 
 from ram_init_recover.core.errors import ParseError
@@ -130,3 +132,72 @@ def test_unbacked_coverage_and_writable_parts():
     assert not image.backed_parts_writable(0x0FF0, 0x30)
     with pytest.raises(TypeError):
         image.unbacked_covers(0x2000, "x")
+
+
+# --------------------------------------------------------------------------- many adjacent regions
+
+
+class CountingRegions(tuple):
+    """The image's region tuple, counting every indexed access (how many regions a query visits)."""
+
+    visits = 0
+
+    def __getitem__(self, item):
+        CountingRegions.visits += 1
+        return tuple.__getitem__(self, item)
+
+
+def _counted(image: MemoryImage) -> MemoryImage:
+    image._regions = CountingRegions(image._regions)
+    CountingRegions.visits = 0
+    return image
+
+
+def _visits(query) -> int:
+    CountingRegions.visits = 0
+    query()
+    return CountingRegions.visits
+
+
+def test_span_queries_match_a_byte_by_byte_reference():
+    rng = random.Random(7)
+    for _ in range(300):
+        regions = []
+        for _r in range(rng.randint(0, 8)):
+            start = rng.choice((rng.randrange(0, 0x100), regions[-1].end if regions else 0))
+            regions.append(Region(start, bytes(rng.randint(1, 24)), True, rng.random() < 0.6, rng.random() < 0.5))
+        image = MemoryImage(regions)
+        writable = {}
+        for region in image.regions:
+            writable.update((addr, region.writable) for addr in range(region.start, region.end))
+        for _q in range(40):
+            addr, size = rng.randrange(-2, 0x140), rng.randint(1, 48)
+            span = range(addr, addr + size)
+            end = addr
+            while end in writable:
+                end += 1
+            assert image.contiguous_end(addr) == end
+            assert image.is_backed(addr, size) == all(a in writable for a in span)
+            assert image.backed_writable(addr, size) == all(writable.get(a, False) for a in span)
+            assert image.backed_parts_writable(addr, size) == all(writable.get(a, True) for a in span)
+            assert image.overlaps_backed(addr, size) == any(a in writable for a in span)
+            assert image.regions_in(addr, addr + size) == tuple(r for r in image.regions
+                                                                if r.start < addr + size and r.end > addr)
+        assert image.regions_in(0x40, 0x40) == ()
+
+
+def test_span_queries_over_thousands_of_adjacent_regions_visit_few_of_them():
+    count = 4096
+    regions = [Region(0x1000 + 16 * i, bytes(16), True, i < count - 1, True) for i in range(count)]
+    image = _counted(MemoryImage(regions + [Region(0x1000 + 16 * count + 16, bytes(16), writable=True)]))
+    first, end = 0x1000, 0x1000 + 16 * count
+    for query in (lambda: image.contiguous_end(first), lambda: image.is_backed(first, 16 * count),
+                  lambda: image.is_code(first + 8), lambda: image.backed_writable(first, 16 * (count - 1)),
+                  lambda: image.backed_parts_writable(first, 16 * count), lambda: image.view(first + 4, 8),
+                  lambda: image.overlaps_backed(first - 8, 16), lambda: image.regions_in(first, end)):
+        assert _visits(query) <= 4
+    assert image.contiguous_end(first) == end and image.contiguous_end(end - 1) == end
+    assert image.is_backed(first, 16 * count) and not image.is_backed(first, 16 * count + 1)
+    assert image.backed_writable(first, 16 * (count - 1)) and not image.backed_writable(first, 16 * count)
+    assert image.backed_parts_writable(first, 16 * (count - 1)) and not image.backed_parts_writable(0, 1 << 20)
+    assert image.backed_parts_writable(end, 32) and len(image.regions_in(first, end)) == count

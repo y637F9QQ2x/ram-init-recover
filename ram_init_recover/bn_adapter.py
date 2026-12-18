@@ -47,11 +47,20 @@ MAX_IMAGE_BYTES = 1 << 30
 MAX_LOGGED_ERRORS = 20
 #: Comments written at table entries, at most.
 MAX_ENTRY_COMMENTS = 10_000
+#: View edits made between two cancellation polls.
+POLL_EDITS = 64
 #: The largest ELF program header table read.
 MAX_PHDR_BYTES = 1 << 20
 TYPE_SOURCES = (
     ("ScatterloadEntry", "struct ScatterloadEntry { uint32_t load; uint32_t exec; uint32_t size; uint32_t handler; };"),
     ("IarInitRecord", "struct IarInitRecord { int32_t routine; };"),
+)
+#: The layout each of :data:`TYPE_SOURCES` defines: ``(width, ((member name, offset, width), ...))``.  A type of
+#: that name the view already has is compared with it, not parsed again: the view's type parser refuses to
+#: redefine a name the view defines.
+TYPE_LAYOUTS = (
+    ("ScatterloadEntry", (16, (("load", 0, 4), ("exec", 4, 4), ("size", 8, 4), ("handler", 12, 4)))),
+    ("IarInitRecord", (4, (("routine", 0, 4),))),
 )
 
 Progress = Optional[Callable[[str], None]]
@@ -416,23 +425,25 @@ def _add_region(bv, plan: RegionPlan, summary: ApplySummary) -> bool:
     return bool(added)
 
 
-def _comment(bv, addr: int, lines: Sequence[str], summary, comments: List[int]) -> None:
+#: Addresses in the order they were first marked (a dict keeps the order and answers membership in O(1)).
+Marks = Dict[int, None]
+
+
+def _comment(bv, addr: int, lines: Sequence[str], summary, comments: Marks) -> None:
     existing = bv.get_comment_at(addr) or ""
     merged = merge_comment(existing, lines)
     if merged != existing:
         bv.set_comment_at(addr, merged)
         summary.comments += 1
-    if addr not in comments:
-        comments.append(addr)
+    comments.setdefault(addr, None)
 
 
-def _tag(bv, addr: int, text: str, summary: ApplySummary, tags: List[int]) -> None:
+def _tag(bv, addr: int, text: str, summary: ApplySummary, tags: Marks) -> None:
     if bv.get_tag_type(TAG_TYPE) is None:
         bv.create_tag_type(TAG_TYPE, TAG_ICON)
     bv.add_tag(addr, TAG_TYPE, text, True)
     summary.tags += 1
-    if addr not in tags:
-        tags.append(addr)
+    tags.setdefault(addr, None)
 
 
 def _name(bv, addr: int, name: str, symbol_type, summary: ApplySummary) -> None:
@@ -447,12 +458,35 @@ def _name(bv, addr: int, name: str, symbol_type, summary: ApplySummary) -> None:
     summary.symbols += 1
 
 
+def _layout(type_obj) -> Optional[Tuple[int, Tuple[Tuple[str, int, int], ...]]]:
+    """``(width, ((member name, offset, width), ...))`` of a structure type; ``None`` for any other type."""
+    try:
+        members = list(getattr(type_obj, "members", None) or [])
+        if not members:
+            return None
+        return int(type_obj.width), tuple((str(m.name), int(m.offset), int(m.type.width)) for m in members)
+    except Exception:  # not a structure, or an API difference: the layouts cannot be compared
+        return None
+
+
 def _ensure_type(bv, name: str, ours: Set[str], summary: ApplySummary) -> bool:
-    """Define ``name`` (``ScatterloadEntry`` or ``IarInitRecord``) unless a type of that name that is not ours exists."""
-    if bv.get_type_by_name(name) is not None and name not in ours:
-        summary.notes.append(f"the existing type {name} was kept, so the table is not typed")
-        return False
-    if name in ours and bv.get_type_by_name(name) is not None:
+    """Define ``name`` (``ScatterloadEntry`` or ``IarInitRecord``) unless a different type of that name exists.
+
+    A type of that name that the state does not list as ours (Remove drops
+    the state, and the types stay) is used when its layout is the plugin's
+    own (:data:`TYPE_LAYOUTS`: the same members at the same offsets with the
+    same widths); any other one is kept and the table is left untyped.  The
+    source is parsed only when the view has no type of that name, because
+    the type parser refuses a definition of a name the view already defines.
+    """
+    existing = bv.get_type_by_name(name)
+    if existing is not None:
+        if name in ours:
+            return True
+        if _layout(existing) != dict(TYPE_LAYOUTS)[name]:
+            summary.notes.append(f"the existing type {name} was kept, so the table is not typed")
+            return False
+        ours.add(name)  # this plugin's own type from an earlier run: it is used as it is
         return True
     source = dict(TYPE_SOURCES)[name]
     parsed = bv.parse_types_from_string(source)
@@ -481,8 +515,11 @@ def _define_var(bv, addr: int, text: str, summary: ApplySummary) -> None:
     summary.data_vars += 1
 
 
-def _annotate(bv, notes: Sequence[Annotation], summary: ApplySummary, types: Set[str], comments: List[int]) -> None:
-    for note in notes:
+def _annotate(bv, notes: Sequence[Annotation], summary: ApplySummary, types: Set[str], comments: Marks,
+              cancelled: Cancelled = None) -> None:
+    for index, note in enumerate(notes):
+        if not index % POLL_EDITS:
+            _check_cancel(cancelled)
         try:
             if note.name:
                 kind = bn.SymbolType.FunctionSymbol if note.what == "function" else bn.SymbolType.DataSymbol
@@ -560,30 +597,45 @@ def _strip_comment(bv, addr: int) -> bool:
     return True
 
 
-def _clear_previous(bv, state: State, plans: Sequence[RegionPlan], merge: bool, summary: ApplySummary) -> State:
-    """Remove what earlier runs created (``merge``: only the regions and sections the plans replace)."""
+def _clear_previous(bv, state: State, plans: Sequence[RegionPlan], merge: bool, summary: ApplySummary,
+                    cancelled: Cancelled = None) -> State:
+    """Remove what earlier runs created (``merge``: only the regions and sections the plans replace).
+
+    Every loop polls ``cancelled`` each :data:`POLL_EDITS` edits.
+    """
     planned = {plan.name for plan in plans}
     names = [name for name, _s, _e in own_regions(bv)] + list(state.regions)
-    for name in dict.fromkeys(names):
+    for index, name in enumerate(dict.fromkeys(names)):
+        if not index % POLL_EDITS:
+            _check_cancel(cancelled)
         if merge and name not in planned:
             continue
         if _attempt(summary, f"remove the region {name}", lambda name=name: _remove_region(bv, name, summary)):
             summary.regions_removed += 1
-    for name in _section_names(bv, state):
+    for index, name in enumerate(_section_names(bv, state)):
+        if not index % POLL_EDITS:
+            _check_cancel(cancelled)
         if not merge or name in planned:
             _attempt(summary, f"remove the section {name}", lambda name=name: _remove_section(bv, name))
     if merge:
-        for addr in dict.fromkeys(plan.start for plan in plans if plan.start in state.tags):
-            # the plans tag these addresses again
+        # The plans tag these addresses again.  The plugin's tag type is removed there whatever the state says, so
+        # a missing or unreadable state cannot leave an earlier run's tag beside the new one.
+        for index, addr in enumerate(dict.fromkeys(plan.start for plan in plans)):
+            if not index % POLL_EDITS:
+                _check_cancel(cancelled)
             _attempt(summary, f"remove the tags at {addr:#x}",
                      lambda addr=addr: bv.remove_user_data_tags_of_type(addr, TAG_TYPE))
         return State(tuple(n for n in state.regions if n not in planned),
                      tuple(n for n in state.sections if n not in planned), state.tags, state.comments, state.types)
     tags, comments = _own_marks(bv, state)
-    for addr in tags:
+    for index, addr in enumerate(tags):
+        if not index % POLL_EDITS:
+            _check_cancel(cancelled)
         _attempt(summary, f"remove the tags at {addr:#x}",
                  lambda addr=addr: bv.remove_user_data_tags_of_type(addr, TAG_TYPE))
-    for addr in comments:
+    for index, addr in enumerate(comments):
+        if not index % POLL_EDITS:
+            _check_cancel(cancelled)
         _attempt(summary, f"clean the comment at {addr:#x}", lambda addr=addr: _strip_comment(bv, addr))
     return State(types=state.types)
 
@@ -600,13 +652,13 @@ def apply(bv, plans: Sequence[RegionPlan], recovery: Recovery, options: ApplyOpt
     old = load_view_state(bv)
     regions: List[str] = []
     sections: List[str] = []
-    tags: List[int] = []
-    comments: List[int] = []
+    tags: Marks = {}
+    comments: Marks = {}
     types: Set[str] = set(old.types)
     try:
         with _undo_group(bv) as undo:
             try:
-                kept = _clear_previous(bv, old, plans, options.merge, summary)
+                kept = _clear_previous(bv, old, plans, options.merge, summary, cancelled)
                 for index, plan in enumerate(plans):
                     if not index % 16:
                         _check_cancel(cancelled)
@@ -633,13 +685,15 @@ def apply(bv, plans: Sequence[RegionPlan], recovery: Recovery, options: ApplyOpt
                         _error(summary, f"could not create {plan.name}: {exc}")
                 _check_cancel(cancelled)
                 for count, entry in enumerate(recovery.entries[:MAX_ENTRY_COMMENTS]):
+                    if count and not count % POLL_EDITS:
+                        _check_cancel(cancelled)
                     if entry.entry_addr != entry.dst or not entry.applicable:
                         try:
                             _comment(bv, entry.entry_addr, [entry_comment_text(entry)], summary, comments)
                         except Exception as exc:
                             _error(summary, f"could not comment {entry.entry_addr:#x}: {exc}")
                 if options.annotate:
-                    _annotate(bv, annotations(recovery), summary, types, comments)
+                    _annotate(bv, annotations(recovery), summary, types, comments, cancelled)
                 _check_cancel(cancelled)
             except AnalysisCancelled:
                 summary.cancelled = True
@@ -686,20 +740,27 @@ def remove(bv, *, progress: Progress = None, cancelled: Cancelled = None) -> Rem
         with _undo_group(bv):
             names = [name for name, _s, _e in own_regions(bv)] + list(state.regions)
             for index, name in enumerate(dict.fromkeys(names)):
-                if not index % 64:
+                if not index % POLL_EDITS:
                     _check_cancel(cancelled)
                 if _attempt(summary, f"remove the region {name}", lambda name=name: _remove_region(bv, name, summary)):
                     summary.regions += 1
-            for name in _section_names(bv, state):
+            for index, name in enumerate(_section_names(bv, state)):
+                if not index % POLL_EDITS:
+                    _check_cancel(cancelled)
                 if _attempt(summary, f"remove the section {name}", lambda name=name: _remove_section(bv, name)):
                     summary.sections += 1
-            for addr in tags:
+            for index, addr in enumerate(tags):
+                if not index % POLL_EDITS:
+                    _check_cancel(cancelled)
                 if _attempt(summary, f"remove the tags at {addr:#x}", lambda addr=addr: _remove_tags(bv, addr)):
                     summary.tags += 1
             _check_cancel(cancelled)
-            for addr in comments:
+            for index, addr in enumerate(comments):
+                if index and not index % POLL_EDITS:
+                    _check_cancel(cancelled)
                 if _attempt(summary, f"clean the comment at {addr:#x}", lambda addr=addr: _strip_comment(bv, addr)):
                     summary.comments += 1
+            _check_cancel(cancelled)  # a late cancel still reverts the undo group before it is committed
             try:
                 bv.remove_metadata(STATE_KEY)
             except Exception as exc:  # the state is harmless once everything it lists is gone

@@ -7,7 +7,7 @@ cancellation at least every :data:`POLL_GAP` seconds and stop within that
 when cancelled.  Every bound is CPU time (``time.process_time``), which other
 processes competing for the CPU do not perturb: these are CPU-time
 algorithmic-regression guards, not benchmarks, and are asserted only when
-``RAM_INIT_RECOVER_PERF`` is set (shared CI runners are too slow for them).  Data that only looks like an
+``RAM_INIT_RECOVER_PERF`` is ``1`` (shared CI runners are too slow for them).  Data that only looks like an
 init table (a parameter registry walked by a loop that calls through each
 entry, a command table) must not be applied, and must not hide a GNU image's
 real ``.data`` and ``.bss``.
@@ -41,7 +41,7 @@ def _timed(function, *args, **kwargs):
     started = time.process_time()  # CPU time: load on the machine cannot trip the bound
     result = function(*args, **kwargs)
     elapsed = time.process_time() - started
-    if os.environ.get("RAM_INIT_RECOVER_PERF"):  # opt-in: timing bounds are machine-dependent
+    if os.environ.get("RAM_INIT_RECOVER_PERF") == "1":  # opt-in: timing bounds are machine-dependent
         assert elapsed < BOUND
     return result
 
@@ -220,7 +220,7 @@ def test_floods_finish_with_the_default_budget_and_poll_often(name):
     assert not recovery.tables
     marks = [started] + polls + [started + elapsed]
     assert len(polls) > 10
-    if os.environ.get("RAM_INIT_RECOVER_PERF"):  # opt-in: timing bounds are machine-dependent
+    if os.environ.get("RAM_INIT_RECOVER_PERF") == "1":  # opt-in: timing bounds are machine-dependent
         assert elapsed < BOUND
         assert max(b - a for a, b in zip(marks, marks[1:])) < POLL_GAP
 
@@ -243,8 +243,24 @@ def test_floods_stop_soon_after_a_cancel_request(name):
         _analyze(image, should_cancel=should_cancel)
     stopped = time.process_time()
     assert asked
-    if os.environ.get("RAM_INIT_RECOVER_PERF"):  # opt-in: timing bounds are machine-dependent
+    if os.environ.get("RAM_INIT_RECOVER_PERF") == "1":  # opt-in: timing bounds are machine-dependent
         assert stopped - asked[0] < POLL_GAP
+
+
+def test_thousands_of_adjacent_tiny_regions_cost_what_one_region_costs():
+    """An ELF with thousands of small adjacent segments becomes thousands of regions: every adjacent word pair is
+    still a candidate, and each candidate's span checks look up a few regions instead of walking the run."""
+    from test_core_image import CountingRegions, _counted
+
+    count = 2048
+    words = struct.pack(f"<{4 * count}I", *(BASE + 4 * i for i in range(4 * count)))
+    whole = _timed(_analyze, MemoryImage([Region(BASE, words, executable=True)]))
+    image = _counted(MemoryImage([Region(BASE + 16 * i, words[16 * i:16 * i + 16], executable=True)
+                                  for i in range(count)]))
+    split = _timed(_analyze, image)
+    assert (split.tables, split.stats, split.budget_note) == (whole.tables, whole.stats, whole.budget_note)
+    assert dict(split.stats)["Anchor candidates tried"] == str(4 * count - 1)
+    assert CountingRegions.visits <= 64 * count  # linear in the regions, not quadratic
 
 
 def test_the_entry_flood_assesses_each_entry_once():
@@ -329,7 +345,7 @@ def test_many_entry_symbols_are_capped_in_linear_time():
     started = time.process_time()  # CPU time: a CPU-time algorithmic-regression guard, not a benchmark
     recovery = _analyze(fw.image(), symbols={"_start": starts, "Region$$Table$$Base": list(range(200000))})
     elapsed = time.process_time() - started
-    if os.environ.get("RAM_INIT_RECOVER_PERF"):  # opt-in: timing bounds are machine-dependent
+    if os.environ.get("RAM_INIT_RECOVER_PERF") == "1":  # opt-in: timing bounds are machine-dependent
         assert elapsed < 5.0
     assert any("_start names 40001 addresses" in w for w in recovery.warnings)
     assert any("200000" in w and "not used" in w for w in recovery.warnings)

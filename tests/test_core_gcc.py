@@ -6,10 +6,10 @@ import pytest
 
 import fwgen
 from fwgen import Asm, T16, thumb_ldr
-from ram_init_recover.core import gcc
+from ram_init_recover.core import gcc, recover
 from ram_init_recover.core.image import MemoryImage, Region
 from ram_init_recover.core.model import (BACKED, COPY, FAILED, IN_PLACE, INVALID, OK, PATTERN, SKIPPED, SYMBOL,
-                                         ZERO, Budget)
+                                         ZERO, AnalysisOptions, Budget)
 
 BASE = 0x08000000
 RAM = 0x20000000
@@ -155,3 +155,59 @@ def test_zero_pair_before_the_copy_and_empty_data():
     assert [(e.kind, e.status) for e in table.entries] == [(COPY, SKIPPED), (ZERO, OK)]
     image, labels = _routine(["init", RAM, RAM, RAM + 0x10, RAM + 0x10])  # empty .data and an empty pair
     assert gcc.match_startup(image, labels["start"], True, None, Budget(), max_region=MAX) == (None, [])
+
+
+# --------------------------------------------------------------------------- linker scripts that alias families
+
+
+def _alias_image() -> MemoryImage:
+    """16 bytes of ``.data`` start values at ``BASE + 0x300``; ``.bss`` mapped without file data."""
+    return MemoryImage([Region(BASE, bytes(0x300) + bytes(range(1, 17)) + bytes(0xF0))],
+                       unbacked=[(RAM + 0x10, RAM + 0x110)])
+
+
+#: As an STM32CubeIDE ELF exposes them: the ST names and the CMSIS names of the same ``.bss``.
+CUBE_IDE = {"_sidata": [BASE + 0x300], "_sdata": [RAM], "_edata": [RAM + 0x10], "_sbss": [RAM + 0x10],
+            "_ebss": [RAM + 0x110], "__bss_start__": [RAM + 0x10], "__bss_end__": [RAM + 0x110]}
+#: As an ASF4 ELF exposes them: the ASF names, and ``_sbss``/``_ebss`` beside ``_szero``/``_ezero``.
+ASF4 = {"_etext": [BASE + 0x300], "_srelocate": [RAM], "_erelocate": [RAM + 0x10], "_szero": [RAM + 0x10],
+        "_ezero": [RAM + 0x110], "_sbss": [RAM + 0x10], "_ebss": [RAM + 0x110]}
+
+
+@pytest.mark.parametrize("symbols, anchors", [
+    (CUBE_IDE, ["symbols _sidata, _sdata, _edata, _sbss, _ebss"]),
+    (ASF4, ["symbols _sbss, _ebss", "symbols _etext, _srelocate, _erelocate"]),
+], ids=["stm32cubeide", "asf4"])
+def test_aliased_symbol_families_name_each_range_once(symbols, anchors):
+    image = _alias_image()
+    tables, warnings = gcc.from_symbols(symbols, image, max_region=MAX)
+    assert not warnings and [t.anchor for t in tables] == anchors
+    assert sorted((e.kind, e.dst, e.size) for t in tables for e in t.entries) == [(COPY, RAM, 0x10),
+                                                                                   (ZERO, RAM + 0x10, 0x100)]
+    assert all([e.index for e in t.entries] == list(range(len(t.entries))) for t in tables)
+    recovery = recover.analyze(image, symbols=symbols, name_at=None, entries=[], default_thumb=True,
+                               options=AnalysisOptions())
+    assert sorted((e.kind, e.dst) for e in recovery.applicable) == [(COPY, RAM), (ZERO, RAM + 0x10)]
+    assert not any("overlapping RAM" in w for w in recovery.warnings)
+    plans = recover.plan(recovery)
+    assert sorted(p.start for p in plans) == [RAM, RAM + 0x10]  # one region per destination
+    assert [p.data for p in plans if p.start == RAM] == [bytes(range(1, 17))]
+
+
+def test_families_that_name_different_ranges_are_all_kept():
+    image = _alias_image()
+    symbols = dict(CUBE_IDE, __bss_start__=[RAM + 0x10], __bss_end__=[RAM + 0x100])  # a different .bss end
+    tables, _warnings = gcc.from_symbols(symbols, image, max_region=MAX)
+    assert [(e.kind, e.dst, e.size) for t in tables for e in t.entries] == [
+        (COPY, RAM, 0x10), (ZERO, RAM + 0x10, 0x100), (ZERO, RAM + 0x10, 0xF0)]
+    symbols = dict(CUBE_IDE, __etext=[BASE + 0x300], __data_start__=[RAM], __data_end__=[RAM + 0x10])
+    tables, _warnings = gcc.from_symbols(symbols, image, max_region=MAX)
+    assert len(tables) == 1 and len(tables[0].entries) == 2  # the CMSIS family repeats the ST ranges only
+
+
+def test_a_symbol_with_several_addresses_skips_only_the_range_it_bounds():
+    image = MemoryImage([Region(BASE, bytes(0x100))])
+    tables, warnings = gcc.from_symbols({"_sidata": [BASE, BASE + 4], "_sdata": [RAM], "_edata": [RAM + 4],
+                                         "_sbss": [RAM + 4], "_ebss": [RAM + 8]}, image, max_region=MAX)
+    assert warnings == ["_sidata names 2 addresses, so it is not used; the ST range it bounds is skipped"]
+    assert [(e.kind, e.status) for e in tables[0].entries] == [(ZERO, OK)]  # the rest of the family is used

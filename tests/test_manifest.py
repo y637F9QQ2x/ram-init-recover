@@ -105,7 +105,7 @@ def test_name_and_description(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.match(version) and SERVER_VERSION_RE.match(version) and len(version) <= 16
-    assert version == "1.0.0"
+    assert version == "1.0.1"
     from ram_init_recover import __version__
 
     assert __version__ == version
@@ -168,6 +168,21 @@ def test_readme_documents_commands_settings_and_test_variables():
     for variable in sorted(variables):
         assert f"| `{variable}` |" in readme, variable
     assert 'bv.query_metadata("ram_init_recover.state")' in readme
+
+
+def test_readme_says_the_cpu_time_bounds_are_opt_in():
+    """The default suite checks the work bounds functionally; every clock comparison needs the PERF switch set to 1."""
+    development = _readme().split("\n## Development\n", 1)[1].split("\n## ", 1)[0]
+    text = " ".join(development.split())
+    assert "within a time bound" not in text
+    assert "CPU-time bounds are asserted only when `RAM_INIT_RECOVER_PERF` is `1`" in text
+    row = next(line for line in development.splitlines() if line.startswith("| `RAM_INIT_RECOVER_PERF` |"))
+    assert all(word in row for word in ("64 MiB", "hostile-input", "fuzz", "still run"))
+    switch = 'environ.get("' + "RAM_INIT_RECOVER_PERF" + '")'
+    for path in sorted((ROOT / "tests").glob("*.py")):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if switch in line:
+                assert re.search(re.escape(switch) + r' [!=]= "1"', line), (path.name, line)
 
 
 def test_prior_art_is_credited_humbly(manifest):

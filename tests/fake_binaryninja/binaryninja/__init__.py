@@ -14,7 +14,8 @@ the plugin uses, data variables, tag types and data tags, comments,
 metadata, a parent (raw file) view, and undo groups (begin/commit/revert
 restore snapshots).  As in the product, ``parse_type_string`` parses a single
 type and refuses a named definition (``struct X { ... };``), which
-``parse_types_from_string`` parses.  A background task counts as running from
+``parse_types_from_string`` parses unless the view already defines that name.
+A background task counts as running from
 its construction until ``finish()`` (``RUNNING_TASKS``), as the product lists it
 in the status bar.  Test hooks make a chosen call fail (``view.faults``).
 """
@@ -424,10 +425,22 @@ class BasicTypeParserResult:
     functions: Dict[Any, Any]
 
 
-class Type:
-    """A parsed type: ``kind`` is struct, array, named or primitive; ``width`` is its size in bytes."""
+@dataclass
+class StructureMember:
+    """One member of a structure type, as ``types.StructureMember``: its type, name and byte offset."""
 
-    def __init__(self, kind: str, width: int, text: str, members: Sequence[Tuple[str, str]] = ()) -> None:
+    type: "Type"
+    name: str
+    offset: int
+
+
+class Type:
+    """A parsed type: ``kind`` is struct, array, named or primitive; ``width`` is its size in bytes.
+
+    A struct lists its ``members`` (:class:`StructureMember`), as ``StructureType.members`` does.
+    """
+
+    def __init__(self, kind: str, width: int, text: str, members: Sequence[StructureMember] = ()) -> None:
         self.kind = kind
         self.width = width
         self.text = text
@@ -861,14 +874,18 @@ class BinaryView:
             parts = field.split()
             if len(parts) != 2 or parts[0] not in _PRIMITIVES:
                 raise SyntaxError(f"cannot parse member {field!r}")
-            members.append((parts[1], parts[0]))
+            members.append(StructureMember(Type("primitive", _PRIMITIVES[parts[0]], parts[0]), parts[1], width))
             width += _PRIMITIVES[parts[0]]
         return Type("struct", width, f"struct {name}" if name else "struct", members)
 
     def parse_types_from_string(self, text: str, options: Optional[List[str]] = None,
                                 include_dirs: Optional[List[str]] = None,
                                 import_dependencies: bool = True) -> BasicTypeParserResult:
-        """Named struct definitions (``struct X { ... };``, one or more); anything else is a SyntaxError."""
+        """Named struct definitions (``struct X { ... };``, one or more); anything else is a SyntaxError.
+
+        As in the product, which passes the core an empty list of names it may
+        redefine, a definition of a name the view already defines is refused.
+        """
         self._fault("parse_types_from_string")
         if not isinstance(text, str):
             raise ValueError("Source must be a string")
@@ -878,6 +895,8 @@ class BinaryView:
             found = re.match(r"struct\s+(\w+)\s*\{([^{}]*)\}\s*;", rest, re.S)
             if found is None:
                 raise SyntaxError("cannot parse " + repr(rest[:40]))
+            if found.group(1) in self._types:
+                raise SyntaxError(f"redefinition of '{found.group(1)}'")
             types[QualifiedName(found.group(1))] = self._struct(found.group(1), found.group(2))
             rest = rest[found.end():].strip()
         return BasicTypeParserResult(types, {}, {})

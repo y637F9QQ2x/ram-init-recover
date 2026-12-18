@@ -90,6 +90,31 @@ def test_gnu_symbols_win_over_disagreeing_code():
     assert any("disagree" in w for w in recovery.warnings)
 
 
+def _aliased(fw, aliasing):
+    """The linker symbols of an ST-order GNU image as a script that aliases two families defines them."""
+    st = fw.symbol_map()
+    sidata, sdata, edata, sbss, ebss = (st[name] for name in ("_sidata", "_sdata", "_edata", "_sbss", "_ebss"))
+    if aliasing == "asf4":  # the ASF names, and _sbss/_ebss beside _szero/_ezero
+        return {"Reset_Handler": st["Reset_Handler"], "_etext": sidata, "_srelocate": sdata, "_erelocate": edata,
+                "_szero": sbss, "_ezero": ebss, "_sbss": sbss, "_ebss": ebss}
+    return dict(st, __bss_start__=sbss, __bss_end__=ebss)  # STM32CubeIDE: the CMSIS names of the same .bss
+
+
+@pytest.mark.parametrize("aliasing", ["asf4", "stm32cubeide"])
+def test_aliased_gnu_symbols_and_a_matched_reset_handler_agree(aliasing):
+    fw = fwgen.gnu_firmware(order="st_new", symbols=True)
+    symbols = _aliased(fw, aliasing)
+    recovery = _analyze(fw, symbols=symbols)
+    assert not recovery.warnings  # the routine and the symbols name the same ranges, split across two tables or not
+    assert sorted(e.kind for e in recovery.entries) == [COPY, "zero"]
+    assert all(t.anchor_kind == SYMBOL for t in recovery.tables) and fwgen.ram_after(recovery, fw) == fw.ram()
+    if aliasing == "asf4":
+        symbols.update(_ezero=[symbols["_ezero"][0] + 0x20], _ebss=[symbols["_ebss"][0] + 0x20])
+        recovery = _analyze(fw, symbols=symbols)  # now the code clears less than the symbols name
+        assert any("and the linker symbols disagree" in w for w in recovery.warnings)
+        assert all(t.anchor_kind == SYMBOL for t in recovery.tables)
+
+
 def test_mixed_armlink_table_and_gnu_symbols():
     fw = fwgen.armlink_firmware(symbols=True)
     symbols = fw.symbol_map()

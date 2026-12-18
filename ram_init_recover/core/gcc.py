@@ -19,7 +19,8 @@ not applied.
 
 from __future__ import annotations
 
-from typing import List, Mapping, Optional, Sequence, Tuple
+import dataclasses
+from typing import List, Mapping, Optional, Sequence, Set, Tuple
 
 from .armlink import destination_status
 from .image import MemoryImage
@@ -70,29 +71,45 @@ def from_symbols(symbols: Mapping[str, Sequence[int]], image: MemoryImage, *,
                  max_region: int) -> Tuple[List[InitTable], List[str]]:
     """The copy and zero ranges the linker-script symbols name, one table per symbol family found.
 
-    The tables carry no bytes yet: :func:`~.lz.load_payloads` reads them.
+    Linker scripts often define the names of several families for the same
+    ranges (STM32CubeIDE: ``_sbss`` and ``__bss_start__``; ASF4: ``_szero``
+    and ``_sbss``): a range an earlier family of :data:`FAMILIES` already
+    names is not listed again, and a family that names nothing new gets no
+    table.  The tables carry no bytes yet: :func:`~.lz.load_payloads` reads
+    them.
     """
     tables: List[InitTable] = []
     warnings: List[str] = []
+    emitted: Set[Tuple[str, int, int, int]] = set()
     for label, names in FAMILIES:
         values: List[Optional[int]] = []
         for name in names:
             found = sorted({a for a in symbols.get(name, ()) if isinstance(a, int) and not isinstance(a, bool)})
             if len(found) > 1:
-                warnings.append(f"{name} names {len(found)} addresses; the {label} symbols are not used")
+                warnings.append(f"{name} names {len(found)} addresses, so it is not used; the {label} range it "
+                                "bounds is skipped")
             values.append(found[0] if len(found) == 1 else None)
         src, start, end, bss_start, bss_end = values
         anchor = start if start is not None else bss_start
         if anchor is None:
             continue
-        entries: List[InitEntry] = []
+        built: List[Tuple[Sequence[str], InitEntry]] = []
         if src is not None and start is not None and end is not None:
-            entries.append(_copy_entry(image, anchor, 0, src, src, start, end, SYMBOL, max_region))
+            built.append((names[:3], _copy_entry(image, anchor, 0, src, src, start, end, SYMBOL, max_region)))
         if bss_start is not None and bss_end is not None:
-            entries.append(_zero_entry(image, anchor, len(entries), bss_start, bss_start, bss_end, SYMBOL,
-                                       max_region))
+            built.append((names[3:], _zero_entry(image, anchor, 0, bss_start, bss_start, bss_end, SYMBOL,
+                                                 max_region)))
+        entries: List[InitEntry] = []
+        skipped: Set[str] = set()
+        for group, entry in built:
+            key = (entry.kind, -1 if entry.src is None else entry.src, entry.dst, entry.size)
+            if key in emitted:  # an earlier family already names this range
+                skipped.update(group)
+                continue
+            emitted.add(key)
+            entries.append(dataclasses.replace(entry, index=len(entries)))
         if entries:
-            present = [name for name, value in zip(names, values) if value is not None]
+            present = [name for name, value in zip(names, values) if value is not None and name not in skipped]
             tables.append(InitTable(GNU, anchor, anchor, "symbols " + ", ".join(present), tuple(entries),
                                     anchor_kind=SYMBOL))
     return tables, warnings

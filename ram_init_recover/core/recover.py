@@ -238,8 +238,13 @@ class _Ranges:
         return any(self.hits(e.dst, e.end) for e in table.entries if e.size > 0)
 
 
+def _range_key(entry: InitEntry) -> Tuple[str, int, int, int]:
+    """What an entry writes: its kind, source (-1 for none), destination and size."""
+    return (entry.kind, -1 if entry.src is None else entry.src, entry.dst, entry.size)
+
+
 def _entry_key(table: InitTable) -> Tuple[Tuple[str, int, int, int], ...]:
-    return tuple(sorted((e.kind, -1 if e.src is None else e.src, e.dst, e.size) for e in table.entries))
+    return tuple(sorted(_range_key(e) for e in table.entries))
 
 
 # --------------------------------------------------------------------------- the steps
@@ -386,7 +391,9 @@ def _gnu_tables(ctx: _Context, symbols: Symbols, entries: Sequence[int], others:
     """The GNU copy and zero ranges of the linker symbols and of the startup routines' literal loads.
 
     The step has a budget of its own, so a scan that spent its budget still
-    leaves it work to do.  Startup code that disagrees with the symbols, or
+    leaves it work to do.  Startup code whose every range the symbols name
+    (in one table or across the tables of aliased families) adds nothing and
+    is dropped quietly.  Startup code that disagrees with the symbols, or
     that writes RAM a table found otherwise also writes, is reported and not
     used.
     """
@@ -417,13 +424,14 @@ def _gnu_tables(ctx: _Context, symbols: Symbols, entries: Sequence[int], others:
             warnings.append("startup routines disagree about the RAM they initialize; nothing is applied from them")
             matched = []
             break
-    symbol_keys = {_entry_key(t) for t in symbol_tables}
+    # Entry by entry: aliased symbol families can split one routine's ranges across two symbol tables.
+    symbol_keys = {_range_key(e) for t in symbol_tables for e in t.entries}
     symbol_ranges = _Ranges(e for t in symbol_tables for e in t.entries)
     other_ranges = _Ranges(e for t in others for e in t.entries)
     kept: List[InitTable] = []
     for table in matched:
-        if _entry_key(table) in symbol_keys:
-            continue
+        if all(_range_key(e) in symbol_keys for e in table.entries):
+            continue  # the symbols name every range the startup code writes
         if symbol_ranges.overlaps(table):
             warnings.append(f"the {table.anchor} and the linker symbols disagree; the symbols are used")
             continue

@@ -107,6 +107,18 @@ class MemoryImage:
                 kept.append(region)
         self._regions: Tuple[Region, ...] = tuple(kept)
         self._starts: Tuple[int, ...] = tuple(r.start for r in kept)
+        # One backward pass: the end of the run of adjacent regions each region belongs to, and the index of the
+        # first region at or after each one that is not writable, so the span queries need no walk over regions.
+        count = len(kept)
+        run_end = [0] * count
+        next_readonly = [count] * (count + 1)
+        for index in range(count - 1, -1, -1):
+            region = kept[index]
+            adjacent = index + 1 < count and kept[index + 1].start == region.end
+            run_end[index] = run_end[index + 1] if adjacent else region.end
+            next_readonly[index] = next_readonly[index + 1] if region.writable else index
+        self._run_end: Tuple[int, ...] = tuple(run_end)
+        self._next_readonly: Tuple[int, ...] = tuple(next_readonly)
         self.unbacked: Tuple[Range, ...] = _merge(unbacked)
         self._unbacked_starts: Tuple[int, ...] = tuple(start for start, _end in self.unbacked)
 
@@ -134,16 +146,26 @@ class MemoryImage:
         index = self._index(addr)
         return self._regions[index] if index >= 0 else None
 
+    def regions_in(self, start: int, end: int) -> Tuple[Region, ...]:
+        """The regions that overlap ``[start, end)``, in address order (found by bisection)."""
+        self._check_span(start, end)
+        if end <= start:
+            return ()
+        first = max(0, bisect.bisect_right(self._starts, start) - 1)
+        if first < len(self._regions) and self._regions[first].end <= start:
+            first += 1
+        last = bisect.bisect_left(self._starts, end)
+        return self._regions[first:last]
+
     def contiguous_end(self, addr: int) -> int:
         """The end of the run of adjacent backed regions that holds ``addr`` (``addr`` itself when unbacked)."""
         index = self._index(addr)
-        if index < 0:
-            return addr
-        end = self._regions[index].end
-        while index + 1 < len(self._regions) and self._regions[index + 1].start == end:
-            index += 1
-            end = self._regions[index].end
-        return end
+        return addr if index < 0 else self._run_end[index]
+
+    def _writable_from(self, index: int, end: int) -> bool:
+        """Every region from ``index`` on that starts below ``end`` is writable."""
+        readonly = self._next_readonly[index]
+        return readonly >= len(self._regions) or self._regions[readonly].start >= end
 
     @staticmethod
     def _check_span(addr: int, size: int) -> None:
@@ -174,26 +196,16 @@ class MemoryImage:
     def backed_parts_writable(self, addr: int, size: int) -> bool:
         """Every backed byte of ``[addr, addr + size)`` lies in a writable region (there may be none)."""
         self._check_span(addr, size)
-        end = addr + size
         index = max(0, bisect.bisect_right(self._starts, addr) - 1)
-        while index < len(self._regions) and self._regions[index].start < end:
-            region = self._regions[index]
-            if region.end > addr and not region.writable:
-                return False
-            index += 1
-        return True
+        if index < len(self._regions) and self._regions[index].end <= addr:
+            index += 1  # the region before ``addr`` ends before it
+        return self._writable_from(index, addr + size)
 
     def backed_writable(self, addr: int, size: int) -> bool:
         """``[addr, addr + size)`` is backed by writable regions only (a loader already placed data there)."""
         if not self.is_backed(addr, size):
             return False
-        index = self._index(addr)
-        end = addr + size
-        while index < len(self._regions) and self._regions[index].start < end:
-            if not self._regions[index].writable:
-                return False
-            index += 1
-        return True
+        return self._writable_from(self._index(addr), addr + size)
 
     def is_executable(self, addr: int) -> bool:
         region = self.region_at(addr)

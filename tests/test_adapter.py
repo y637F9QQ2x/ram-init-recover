@@ -11,6 +11,7 @@ from ram_init_recover import bn_adapter as adapter
 from ram_init_recover.core import recover
 from ram_init_recover.core.errors import AnalysisCancelled
 from ram_init_recover.core.model import AnalysisOptions
+from ram_init_recover.core.report import table_comment
 from ram_init_recover.core.state import load_state
 
 RAM_BASE = 0x20000000
@@ -212,14 +213,23 @@ def test_cancelling_reverts_everything():
         view.query_metadata(adapter.STATE_KEY)
 
 
-def test_conflicting_user_type_leaves_the_table_untyped():
-    fw = fwgen.armlink_firmware()
+@pytest.mark.parametrize("build, name, source, label", [
+    (fwgen.armlink_firmware, "ScatterloadEntry", "struct ScatterloadEntry { uint32_t a; };", "Region$$Table$$Base"),
+    (fwgen.iar_firmware, "IarInitRecord", "struct IarInitRecord { uint16_t routine; };", "record0"),
+], ids=["armlink", "iar"])
+def test_conflicting_user_type_leaves_the_table_untyped(build, name, source, label):
+    fw = build()
     view = firmware_view(fw)
-    type_obj = view.parse_types_from_string("struct ScatterloadEntry { uint32_t a; };").types["ScatterloadEntry"]
-    view.define_user_type("ScatterloadEntry", type_obj)
-    summary, _recovery = _apply(view)
-    assert view.get_data_var_at(fw.labels["Region$$Table$$Base"]) is None
-    assert any("ScatterloadEntry" in note for note in summary.notes)
+    type_obj = view.parse_types_from_string(source).types[name]
+    view.define_user_type(name, type_obj)
+    summary, recovery = _apply(view)
+    addr = fw.labels[label]
+    assert view.get_data_var_at(addr) is None and view.get_type_by_name(name) is type_obj
+    assert any(f"existing type {name} was kept" in note for note in summary.notes)
+    # the type is a note, not an error, and the table's comment is still written
+    assert summary.errors == 0 and summary.types == 0
+    (table,) = recovery.tables
+    assert table_comment(table) in view.get_comment_at(addr).split("\n")
 
 
 def test_user_data_variables_are_kept():
@@ -522,3 +532,158 @@ def test_remove_counts_only_addresses_that_still_had_a_tag():
     _apply(view)
     view.faults["get_tags_at"] = RuntimeError("no list")
     assert adapter.remove(view).tags == len(fw.ram())  # unknown: every recorded address counts
+
+
+# --------------------------------------------------------------------------- cancellation during long edit loops
+
+
+def _zero_firmware(count: int):
+    return fwgen.armlink_firmware(items=[fwgen.Item("zero", 0x10, RAM_BASE + 0x10 * i) for i in range(count)])
+
+
+def _marks(view) -> int:
+    """The plugin's comment lines in the view."""
+    return sum(text.count("[ram-init]") for text in view.address_comments.values())
+
+
+@pytest.mark.parametrize("count, late", [(80, False), (1, True)], ids=["during-the-strip", "after-the-strip"])
+def test_a_cancel_while_remove_strips_comments_reverts_it(count, late):
+    fw = _zero_firmware(count)
+    view = firmware_view(fw)
+    _apply(view)
+    marked, regions = _marks(view), len(own_regions(view))
+    assert regions == count and marked > (0 if late else adapter.POLL_EDITS)
+    wanted = marked if late else 1  # cancelled once every line (late) or the first line is stripped
+    summary = adapter.remove(view, cancelled=lambda: marked - _marks(view) >= wanted)
+    assert summary.cancelled and view.undo_log[-1][0] == "revert"
+    assert _marks(view) == marked and len(own_regions(view)) == regions and view.data_tags(RAM_BASE)
+    assert load_state(view.query_metadata(adapter.STATE_KEY)).regions  # the state stays with what it lists
+
+
+def test_apply_stops_soon_after_a_cancel_while_commenting_entries():
+    fw = _zero_firmware(300)
+    view = firmware_view(fw)
+    recovery = _recover(view)
+    plans = recover.plan(recovery)
+    writes = []
+    real = view.set_comment_at
+
+    def set_comment_at(addr, comment):
+        writes.append(addr)
+        real(addr, comment)
+
+    view.set_comment_at = set_comment_at
+    # every plan writes one comment first; the cancel comes with the first entry comment after them
+    summary = adapter.apply(view, plans, recovery, adapter.ApplyOptions(), cancelled=lambda: len(writes) > len(plans))
+    assert summary.cancelled and summary.reverted and not own_regions(view)
+    assert len(writes) - len(plans) <= adapter.POLL_EDITS
+
+
+def test_a_cancel_before_an_earlier_run_is_cleared_removes_nothing():
+    fw = _zero_firmware(80)
+    view = firmware_view(fw)
+    _apply(view)
+    recovery = _recover(view)
+    present = []
+
+    def cancelled():
+        present.append(len(own_regions(view)))
+        return True
+
+    summary = adapter.apply(view, recover.plan(recovery), recovery, adapter.ApplyOptions(), cancelled=cancelled)
+    assert summary.cancelled and summary.reverted
+    assert present == [80] and len(own_regions(view)) == 80  # polled before the first removal
+    merged = adapter.apply(view, recover.plan(recovery), recovery, adapter.ApplyOptions(merge=True),
+                           cancelled=cancelled)
+    assert merged.cancelled and present == [80, 80]
+
+
+def test_annotating_polls_for_cancellation():
+    view = firmware_view(fwgen.armlink_firmware())
+    notes = [recover.Annotation(0x08000000 + 4 * i, "data", f"name_{i}") for i in range(300)]
+    calls = []
+
+    def cancelled():
+        calls.append(1)
+        return len(calls) > 1
+
+    summary = adapter.ApplySummary()
+    with pytest.raises(AnalysisCancelled):
+        adapter._annotate(view, notes, summary, set(), {}, cancelled)
+    assert len(calls) == 2 and summary.symbols + summary.names_kept == adapter.POLL_EDITS
+
+
+# --------------------------------------------------------------------------- state lost between runs
+
+
+@pytest.mark.parametrize("build, type_name, label", [
+    (fwgen.armlink_firmware, "ScatterloadEntry", "Region$$Table$$Base"),
+    (fwgen.iar_firmware, "IarInitRecord", "record0"),
+], ids=["armlink", "iar"])
+def test_types_left_by_remove_are_used_by_the_next_run(build, type_name, label):
+    fw = build()
+    view = firmware_view(fw)
+    first, recovery = _apply(view)
+    assert first.types == 1 and first.data_vars >= 1
+    adapter.remove(view)
+    addr = fw.labels[label]
+    assert view.get_type_by_name(type_name) is not None  # Remove leaves names and types
+    with pytest.raises(SyntaxError, match="redefinition"):  # so the type's source cannot be parsed again
+        view.parse_types_from_string(dict(adapter.TYPE_SOURCES)[type_name])
+    view._data_vars.pop(addr, None)  # the user cleared the table's data variable
+    summary, _recovery = _apply(view)
+    assert summary.errors == 0 and summary.data_vars == first.data_vars and summary.types == 0
+    assert not any("existing type" in note for note in summary.notes)
+    assert str(view.get_data_var_at(addr).type).startswith(f"struct {type_name}")
+    assert table_comment(recovery.tables[0]) in view.get_comment_at(addr).split("\n")
+    assert load_state(view.query_metadata(adapter.STATE_KEY)).types == (type_name,)
+
+
+def test_the_static_type_layouts_are_the_ones_the_sources_define():
+    view = firmware_view(fwgen.armlink_firmware())
+    for name, source in adapter.TYPE_SOURCES:
+        parsed = view.parse_types_from_string(source).types[name]
+        assert adapter._layout(parsed) == dict(adapter.TYPE_LAYOUTS)[name], name
+
+
+def test_an_existing_type_is_compared_without_parsing_its_source():
+    view = firmware_view(fwgen.armlink_firmware())
+    for name, source in adapter.TYPE_SOURCES:
+        view.define_user_type(name, view.parse_types_from_string(source).types[name])
+    parsed = []
+    view.parse_types_from_string = lambda text, *args, **kwargs: parsed.append(text)
+    summary = adapter.ApplySummary()
+    ours = set()
+    assert all(adapter._ensure_type(view, name, ours, summary) for name, _source in adapter.TYPE_SOURCES)
+    assert parsed == [] and ours == {"ScatterloadEntry", "IarInitRecord"} and not summary.notes
+
+
+def test_type_layouts_that_cannot_be_compared_are_not_ours():
+    assert adapter._layout(bn.Type("primitive", 4, "uint32_t")) is None
+    assert adapter._layout(bn.Type("struct", 4, "struct X", [object()])) is None
+    for source in ("struct ScatterloadEntry { uint32_t load; uint32_t exec; uint32_t size; uint16_t handler; };",
+                   "struct ScatterloadEntry { uint32_t a; uint32_t b; uint32_t c; uint32_t d; };"):
+        fw = fwgen.armlink_firmware()
+        view = firmware_view(fw)
+        foreign = view.parse_types_from_string(source)  # one width differs, or every member name
+        view.define_user_type("ScatterloadEntry", foreign.types["ScatterloadEntry"])
+        summary, recovery = _apply(view)
+        addr = fw.labels["Region$$Table$$Base"]
+        assert view.get_data_var_at(addr) is None and summary.types == 0 and summary.errors == 0
+        assert any("existing type ScatterloadEntry was kept" in note for note in summary.notes)
+        assert table_comment(recovery.tables[0]) in view.get_comment_at(addr).split("\n")
+
+
+@pytest.mark.parametrize("stored", ["corrupt", '{"version": 99, "tags": [536870912]}', None],
+                         ids=["corrupt", "newer-version", "missing"])
+def test_manual_runs_without_a_readable_state_do_not_duplicate_tags(stored):
+    fw = fwgen.armlink_firmware()
+    view = firmware_view(fw)
+    _apply(view)
+    if stored is None:
+        view.remove_metadata(adapter.STATE_KEY)
+    else:
+        view.store_metadata(adapter.STATE_KEY, stored)
+    _apply(view, merge=True)  # as Decode Table in Selection and Scan Startup Code Here run
+    for dst in fw.ram():
+        assert [tag.type.name for tag in view.data_tags(dst)] == [adapter.TAG_TYPE], hex(dst)

@@ -521,8 +521,8 @@ class ReferenceIndex:
             return
         self.done.add(window)
         start, end = window * REF_WINDOW, (window + 1) * REF_WINDOW
-        for region in self.image.regions:
-            if not region.executable or region.end <= start or region.start >= end:
+        for region in self.image.regions_in(start, end):  # bisection: no walk over every region per window
+            if not region.executable:
                 continue
             lo, hi = max(start, region.start), min(end, region.end)
             data = region.data[lo - region.start:min(region.end, hi + 2) - region.start]
@@ -535,7 +535,9 @@ class ReferenceIndex:
 
     def _thumb(self, lo: int, hi: int, data: bytes) -> None:
         skip = lo & 1
-        count = (len(data) - skip) // 2
+        count = max(0, (len(data) - skip) // 2)
+        if count == 0:  # a fragment too short for one halfword (unpack_from also refuses an offset past the end)
+            return
         halfwords = struct.unpack_from(f"<{count}H", data, skip)
         first = lo + skip
         hits = [i for i, hw in enumerate(halfwords) if hw & 0xF800 in (0x4800, 0xA000) or hw & 0xFF7F == 0xF85F or
@@ -557,6 +559,8 @@ class ReferenceIndex:
         first = (lo + 3) & ~3
         skip = first - lo
         count = max(0, (min(len(data), hi - lo) - skip) // 4)
+        if count == 0:  # no whole aligned word: the alignment skip may lie past the end of a 1-3 byte fragment
+            return
         words = struct.unpack_from(f"<{count}I", data, skip)
         hits = [i for i, w in enumerate(words) if w >> 28 != 0xF and (w & 0x0F7F0000 == 0x051F0000 or
                                                                     w & 0x0FFF0000 in (0x028F0000, 0x024F0000))]

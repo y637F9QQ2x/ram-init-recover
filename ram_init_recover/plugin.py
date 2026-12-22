@@ -11,7 +11,7 @@ import functools
 import json
 import threading
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Optional, Sequence, Set, Tuple
 
 import binaryninja as bn
@@ -218,6 +218,13 @@ class _Task(bn.BackgroundTaskThread):
             return None
         return adapter.view_inputs(self.bv, progress=self._progress, cancelled=self._cancelled)
 
+    @staticmethod
+    def _with_view_notes(recovery: Recovery, inputs: adapter.ViewInputs) -> Recovery:
+        """``recovery`` with the notes of what could not be read from the view first among its warnings."""
+        if not inputs.notes:
+            return recovery
+        return replace(recovery, warnings=tuple(dict.fromkeys(tuple(inputs.notes) + recovery.warnings)))
+
     def _apply(self, recovery: Recovery, merge: bool) -> Sequence[Tuple[str, str]]:
         """Write ``recovery`` to the view; the rows of what changed (empty when nothing was found)."""
         plans = plan(recovery, executable_copies=self.options.executable_copies)
@@ -267,6 +274,7 @@ class RecoverTask(_Task):
                                            entries=inputs.entries, default_thumb=inputs.default_thumb,
                                            options=self.options.analysis(), progress=self._progress,
                                            should_cancel=self._cancelled)
+        recovery = self.recovery = self._with_view_notes(recovery, inputs)
         applied: Sequence[Tuple[str, str]] = ()
         if self.mode == "apply" and recovery.tables:
             applied = self._apply(recovery, merge=False)
@@ -292,6 +300,7 @@ class SelectionTask(_Task):
                                                     name_at=inputs.name_at, default_thumb=inputs.default_thumb,
                                                     options=self.options.analysis(), progress=self._progress,
                                                     should_cancel=self._cancelled)
+        recovery = self.recovery = self._with_view_notes(recovery, inputs)
         applied = self._apply(recovery, merge=True) if recovery.tables else ()
         end = self.start_address + self.length
         self._finish(recovery, _title(self.bv, f" selection {self.start_address:#x} to {end:#x}"), applied, True)
@@ -312,6 +321,7 @@ class StartupTask(_Task):
                                                    default_thumb=inputs.default_thumb,
                                                    options=self.options.analysis(), progress=self._progress,
                                                    should_cancel=self._cancelled)
+        recovery = self.recovery = self._with_view_notes(recovery, inputs)
         applied = self._apply(recovery, merge=True) if recovery.tables else ()
         self._finish(recovery, _title(self.bv, f" startup code at {self.address:#x}"), applied, True)
 

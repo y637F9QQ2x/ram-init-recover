@@ -283,3 +283,16 @@ def test_refused_and_failed_launches_leave_no_running_task(monkeypatch):
 def test_settings_describe_the_section_semantics():
     props = dict(plugin.SETTINGS)["addSections"]
     assert "code semantics" in props["description"] and "already covers" in props["description"]
+
+
+def test_view_read_notes_reach_the_report():
+    fw = fwgen.armlink_firmware()
+    view = firmware_view(fw)
+    real = view.read
+    view.read = lambda addr, length: real(addr, length)[:max(0, length - 4)]
+    task = plugin.report_command(view)
+    assert task.completed
+    (_view, _title, contents, plain) = bn.REPORTS[-1]
+    assert "could be read; at least 0x4 bytes there are not analyzed" in contents
+    assert "could be read; at least 0x4 bytes there are not analyzed" in plain
+    assert any("not analyzed" in w for w in task.recovery.warnings)

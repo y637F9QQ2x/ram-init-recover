@@ -95,3 +95,18 @@ def test_comment_merging():
 def test_reports_name_no_paths():
     text = report.markdown(_recovery(), "RAM Init Recovery: firmware.bin")
     assert ":\\" not in text and "/" + "home/" not in text
+
+
+def test_plaintext_and_handler_hints_say_how_many_are_not_shown():
+    hinted = tuple(_entry(i, kind=UNKNOWN, status=UNCLASSIFIED, handler=0x8001001 + 4 * i)
+                   for i in range(report.MAX_WARNINGS + 30))
+    table = InitTable(ARMLINK, 0x8000100, 0x8000100, "t", hinted)
+    recovery = Recovery((table,), hinted, tuple(f"warning {i}" for i in range(100)))
+    plain = report.plaintext(recovery, "t")
+    assert f"  {report.MAX_WARNINGS + 30 + 100 - report.MAX_WARNINGS} more warnings are not shown." in plain
+    text = report.markdown(recovery, "t")
+    assert "- 30 more handlers are not shown." in text
+    warned = Recovery(warnings=tuple(f"warning {i}" for i in range(report.MAX_WARNINGS + 100)))
+    assert "  100 more warnings are not shown." in report.plaintext(warned, "t")
+    few = Recovery(warnings=("only one",))
+    assert "not shown" not in report.plaintext(few, "t") and "not shown" not in report.markdown(few, "t")

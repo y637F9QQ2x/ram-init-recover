@@ -370,6 +370,8 @@ def _routines(ctx: _Context, symbols: Symbols, entries: Sequence[int],
               warnings: Optional[List[str]] = None) -> List[int]:
     """The startup routines to read: the entry points, ``Reset_Handler``/``_start`` and the reset vector."""
     notes = warnings if warnings is not None else []
+    if len(entries) > MAX_ADDRESSES_PER_NAME:
+        notes.append(f"{len(entries)} entry points were given; the first {MAX_ADDRESSES_PER_NAME} are read")
     found = list(entries[:MAX_ADDRESSES_PER_NAME])
     for name in ENTRY_SYMBOLS:
         addresses = list(symbols.get(name, ()))
@@ -449,14 +451,19 @@ def _overlap_warnings(entries: Sequence[InitEntry]) -> List[str]:
     out: List[str] = []
     live = sorted((e.dst, order, e) for order, e in enumerate(entries) if e.applicable)
     reach: Optional[Tuple[int, int, InitEntry]] = None
+    unlisted = 0
     for dst, order, entry in live:
-        if reach is not None and dst < reach[0] and len(out) < MAX_LISTED_OVERLAPS:
+        if reach is not None and dst < reach[0] and len(out) >= MAX_LISTED_OVERLAPS:
+            unlisted += 1
+        elif reach is not None and dst < reach[0]:
             first, second = (reach[2], entry) if reach[1] < order else (entry, reach[2])
             out.append(f"{first.dialect} entry {first.table:#x}/{first.index} and {second.dialect} entry "
                        f"{second.table:#x}/{second.index} write overlapping RAM at {dst:#x}; the later one wins, as "
                        "at run time")
         if reach is None or entry.end > reach[0]:
             reach = (entry.end, order, entry)
+    if unlisted:
+        out.append(f"at least {unlisted} more overlapping entry pairs are not listed")
     return out
 
 
@@ -493,8 +500,11 @@ def _recovery(ctx: _Context, tables: List[InitTable], warnings: List[str]) -> Re
     kept_tables: List[InitTable] = []
     for table in ordered:
         if len(entries) + len(table.entries) > MAX_TOTAL_ENTRIES:
+            dropped = ordered[len(kept_tables):]
             warnings = warnings + [f"only the first {len(kept_tables)} tables are kept: together they hold the "
-                                   f"most entries ({MAX_TOTAL_ENTRIES}) one analysis keeps"]
+                                   f"most entries ({MAX_TOTAL_ENTRIES}) one analysis keeps; {len(dropped)} more "
+                                   f"tables with at least {sum(len(t.entries) for t in dropped)} entries are not "
+                                   "kept"]
             break
         kept_tables.append(table)
         if table.dialect == GNU:

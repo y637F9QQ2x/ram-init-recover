@@ -396,3 +396,18 @@ def test_a_flood_of_backed_entries_ends_at_the_default_output_budget():
     assert len(statuses) == armlink.MAX_ENTRIES and statuses.count(BACKED) <= allowed
     assert statuses == [BACKED] * statuses.count(BACKED) + [BUDGET] * (len(statuses) - statuses.count(BACKED))
     assert "output" in recovery.budget_note and not recovery.applicable
+
+
+def test_backed_entries_whose_payload_cannot_be_checked_say_why():
+    ram = 0x20000000
+    image = MemoryImage([Region(0x1000, b"\xff" * 64), Region(ram, bytes(0x3000), writable=True)])
+    table = _table(_backed(0, COPY, 0x9000, 8),        # the source is not in the file
+                   _backed(1, LZ_RLE, 0x1000, 32),     # the stream does not decode
+                   _backed(2, ZERO, None, 0x100))      # zero there: stays backed, no failure to report
+    entries = lz.load_payloads(table, image, Budget(), max_region=1 << 20).entries
+    assert [e.status for e in entries] == [BACKED, BACKED, BACKED]
+    for entry in entries[:2]:
+        assert entry.data is None and not entry.applicable
+        prefix = "the destination is in the file; its payload could not be checked: "
+        assert entry.note.startswith(prefix) and len(entry.note) > len(prefix)
+    assert "could not be checked" not in (entries[2].note or "")

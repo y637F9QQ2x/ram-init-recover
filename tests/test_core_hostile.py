@@ -398,3 +398,43 @@ def test_a_spent_scan_budget_still_reads_the_gnu_startup_code(monkeypatch):
     recovery = _analyze(image)
     assert "candidates" in recovery.budget_note
     assert fwgen.ram_after(recovery, fw) == fw.ram()
+
+
+def test_overlaps_past_the_listed_ones_are_counted():
+    items = [fwgen.Item("zero", 0x100, 0x20000000) for _ in range(80)]
+    fw = fwgen.armlink_firmware(items=items)
+    recovery = recover.analyze(fw.image(), symbols={}, name_at=None, entries=[], default_thumb=True,
+                               options=AnalysisOptions())
+    assert sum("overlapping RAM" in w for w in recovery.warnings) == recover.MAX_LISTED_OVERLAPS
+    assert f"at least {79 - recover.MAX_LISTED_OVERLAPS} more overlapping entry pairs are not listed" in \
+        recovery.warnings
+
+
+def test_table_cap_says_how_much_is_not_kept(monkeypatch):
+    fw = fwgen.armlink_firmware(anchor="absolute")
+    base, limit = fw.labels["Region$$Table$$Base"], fw.labels["Region$$Table$$Limit"]
+    pool = struct.pack("<2I", base, limit)
+    image = MemoryImage([Region(fw.base, fw.data + pool * 40, executable=True)])
+    full = recover.analyze(image, symbols={}, name_at=None, entries=[], default_thumb=True,
+                           options=AnalysisOptions())
+    first = len(full.tables[0].entries)
+    monkeypatch.setattr(recover, "MAX_TOTAL_ENTRIES", first)
+    tables = [recover.InitTable(t.dialect, t.base + i, t.limit, t.anchor, t.entries)
+              for i, t in enumerate(full.tables[:1] * 3)]
+    ctx = recover._Context(image, None, True, AnalysisOptions(), None, None)
+    recovery = recover._recovery(ctx, tables, [])
+    (warning,) = [w for w in recovery.warnings if "tables are kept" in w]
+    assert len(recovery.tables) == 1
+    assert f"{len(tables) - 1} more tables with at least {first * (len(tables) - 1)} entries are not kept" in warning
+
+
+def test_entry_points_past_the_cap_are_noted():
+    fw = fwgen.gnu_firmware()
+    ctx = recover._Context(fw.image(), None, True, AnalysisOptions(), None, None)
+    start = fw.labels["Reset_Handler"]
+    warnings = []
+    recover._routines(ctx, {}, [start + 2 * i for i in range(40)], warnings)
+    assert f"40 entry points were given; the first {recover.MAX_ADDRESSES_PER_NAME} are read" in warnings
+    quiet = []
+    recover._routines(ctx, {}, [start], quiet)
+    assert quiet == []

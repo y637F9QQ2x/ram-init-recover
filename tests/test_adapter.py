@@ -687,3 +687,60 @@ def test_manual_runs_without_a_readable_state_do_not_duplicate_tags(stored):
     _apply(view, merge=True)  # as Decode Table in Selection and Scan Startup Code Here run
     for dst in fw.ram():
         assert [tag.type.name for tag in view.data_tags(dst)] == [adapter.TAG_TYPE], hex(dst)
+
+
+def test_skipped_and_short_view_reads_are_noted_for_the_report():
+    view = bn.BinaryView([(0x1000, b"a" * 64, FLASH), (0x2000, b"b" * 64, FLASH)])
+    notes = []
+    image = adapter.image_from_view(view, max_bytes=100, notes=notes)
+    assert [r.start for r in image.regions] == [0x1000]
+    assert any("segment at 0x2000 (64 bytes) is not read" in note for note in notes)
+    assert any("segment at 0x2000" in text for _l, text, _g in bn.LOG)
+    short = bn.BinaryView([(0x1000, b"a" * 64, FLASH)])
+    short.read = lambda addr, length: b"a" * 10
+    notes = []
+    assert adapter.image_from_view(short, notes=notes).regions[0].data == b"a" * 10
+    assert notes == ["only 0xa of the 0x40 bytes at 0x1000 could be read; at least 0x36 bytes there are not analyzed"]
+    full = bn.BinaryView([(0x1000, b"a" * 64, FLASH)])
+    notes = []
+    adapter.image_from_view(full, notes=notes)
+    assert notes == []
+
+
+def test_skipped_load_images_and_program_headers_are_noted(monkeypatch):
+    items = [fwgen.Item("A", 0x100, RAM_BASE, bytes(range(256)))]
+    fw = fwgen.armlink_firmware(items=items, symbols=True)
+    split = fw.labels["payload0"] - fw.base
+    notes = []
+    assert adapter.elf_load_images(_axf_view(fw, split), max_bytes=4, notes=notes) == []
+    assert len(notes) == 1 and "the load image at" in notes[0] and "is not read" in notes[0]
+    shortened = _axf_view(fw, split)
+    real = shortened.parent_view.read
+    shortened.parent_view.read = lambda addr, length: real(addr, length)[:max(0, length - 3)] \
+        if addr >= 0x100 else real(addr, length)
+    notes = []
+    regions = adapter.elf_load_images(shortened, notes=notes)
+    assert regions and any("at least 0x3 bytes there are not analyzed" in note for note in notes)
+    monkeypatch.setattr(adapter, "MAX_PHDR_BYTES", 8)
+    notes = []
+    assert adapter.elf_load_images(_axf_view(fw, split), notes=notes) == []
+    assert len(notes) == 1 and "program header table" in notes[0] and "no load image is read" in notes[0]
+    inputs = adapter.view_inputs(_axf_view(fw, split))
+    assert inputs.notes == notes
+
+
+def test_entries_past_the_comment_cap_are_counted(monkeypatch):
+    fw = _zero_firmware(30)
+    view = firmware_view(fw)
+    recovery = _recover(view)
+    monkeypatch.setattr(adapter, "MAX_ENTRY_COMMENTS", 10)
+    summary = adapter.apply(view, recover.plan(recovery), recovery, adapter.ApplyOptions())
+    skipped = len(recovery.entries) - 10
+    assert summary.comments_skipped == skipped > 0
+    assert any(f"at least {skipped} more entries get no comment" in note for note in summary.notes)
+    assert dict(summary.rows())["Entries not commented (past the first 10)"] == f"at least {skipped}"
+    assert any(f"at least {skipped} more entries get no comment" in text for _l, text, _g in bn.LOG)
+    monkeypatch.setattr(adapter, "MAX_ENTRY_COMMENTS", 10_000)
+    again = adapter.apply(firmware_view(fw), recover.plan(recovery), recovery, adapter.ApplyOptions())
+    assert again.comments_skipped == 0 and not any(label.startswith("Entries not commented")
+                                                   for label, _v in again.rows())

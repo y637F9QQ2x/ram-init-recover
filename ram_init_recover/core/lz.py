@@ -241,7 +241,8 @@ def _resolve_backed(entry: InitEntry, image: MemoryImage, budget: Budget, max_re
         if loaded.status == BUDGET:
             return dataclasses.replace(entry, status=BUDGET, note=loaded.note)
         if loaded.status != OK:
-            return entry
+            return dataclasses.replace(entry, note=f"the destination is in the file; its payload could not be "
+                                                   f"checked: {loaded.note}")
         data = loaded.data
         entry = dataclasses.replace(entry, packed_size=loaded.packed_size)
     else:

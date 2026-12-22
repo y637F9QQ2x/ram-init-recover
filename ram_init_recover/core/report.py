@@ -182,6 +182,8 @@ def markdown(recovery: Recovery, title: str, applied: Sequence[Tuple[str, str]] 
     hints = _unrecognized(recovery)
     if hints:
         lines += ["", "## Unrecognized handlers", ""] + [f"- {_cell(h)}" for h in hints[:MAX_WARNINGS]]
+        if len(hints) > MAX_WARNINGS:
+            lines.append(f"- {len(hints) - MAX_WARNINGS} more handlers are not shown.")
     warnings = _warnings(recovery)
     if warnings:
         lines += ["", "## Warnings", ""] + [f"- {_cell(w)}" for w in warnings[:MAX_WARNINGS]]
@@ -214,6 +216,8 @@ def plaintext(recovery: Recovery, title: str, applied: Sequence[Tuple[str, str]]
     warnings = _warnings(recovery)
     if hints or warnings:
         lines += ["", "Warnings:"] + [f"  {_clip(w, 400)}" for w in (hints + warnings)[:MAX_WARNINGS]]
+        if len(hints) + len(warnings) > MAX_WARNINGS:
+            lines.append(f"  {len(hints) + len(warnings) - MAX_WARNINGS} more warnings are not shown.")
     if applied:
         lines += ["", "Changes:"] + [f"  {_clip(label)}: {_clip(value)}" for label, value in applied]
     if recovery.stats:

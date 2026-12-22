@@ -157,9 +157,16 @@ def own_regions(bv) -> List[Tuple[str, int, int]]:
     return out
 
 
-def _read_windows(bv, start: int, length: int, cancelled: Cancelled) -> bytes:
+def _note(notes: Optional[List[str]], text: str) -> None:
+    """Log ``text`` at warn level and keep it for the report."""
+    log("warn", text)
+    if notes is not None:
+        notes.append(text)
+
+
+def _read_windows(bv, start: int, length: int, cancelled: Cancelled, notes: Optional[List[str]] = None) -> bytes:
     """``length`` bytes of the view ``bv`` at ``start``, read in :data:`READ_WINDOW` pieces (stops at a short
-    read)."""
+    read, which is noted)."""
     chunks: List[bytes] = []
     addr = start
     while addr < start + length:
@@ -168,14 +175,19 @@ def _read_windows(bv, start: int, length: int, cancelled: Cancelled) -> bytes:
         data = bytes(bv.read(addr, count) or b"")
         chunks.append(data)
         if len(data) < count:
+            read = addr - start + len(data)
+            _note(notes, f"only {read:#x} of the {length:#x} bytes at {start:#x} could be read; at least "
+                         f"{length - read:#x} bytes there are not analyzed")
             break
         addr += count
     return b"".join(chunks)
 
 
-def elf_load_images(bv, *, cancelled: Cancelled = None, max_bytes: int = MAX_IMAGE_BYTES) -> List[Region]:
+def elf_load_images(bv, *, cancelled: Cancelled = None, max_bytes: int = MAX_IMAGE_BYTES,
+                    notes: Optional[List[str]] = None) -> List[Region]:
     """The load images of an ELF or AXF view's segments that load elsewhere than they execute, at their load
-    addresses (read-only data); empty for any other view or when the file cannot be read."""
+    addresses (read-only data); empty for any other view or when the file cannot be read.  Load images or
+    program headers that are skipped or read short are noted in ``notes``."""
     try:
         parent = getattr(bv, "parent_view", None)
     except Exception as exc:  # an API difference: the view's own bytes still work
@@ -185,7 +197,11 @@ def elf_load_images(bv, *, cancelled: Cancelled = None, max_bytes: int = MAX_IMA
         return []
     try:
         header = read_header(bytes(parent.read(0, EHDR_SIZE) or b""))
-        if not header.count or header.table_size > MAX_PHDR_BYTES:
+        if not header.count:
+            return []
+        if header.table_size > MAX_PHDR_BYTES:
+            _note(notes, f"the file's program header table ({header.table_size} bytes) is larger than "
+                         f"{MAX_PHDR_BYTES >> 20} MiB; no load image is read")
             return []
         table = bytes(parent.read(header.offset, header.table_size) or b"")
         segments = load_sources(load_segments(header, table, int(parent.end)))
@@ -201,10 +217,10 @@ def elf_load_images(bv, *, cancelled: Cancelled = None, max_bytes: int = MAX_IMA
     total = 0
     for segment in segments:
         if total + segment.filesz > max_bytes:
-            log("warn", f"the load image at {segment.paddr:#x} is not read: the view holds more than "
-                        f"{max_bytes >> 20} MiB")
+            _note(notes, f"the load image at {segment.paddr:#x} ({segment.filesz} bytes) is not read: the view "
+                         f"holds more than {max_bytes >> 20} MiB")
             continue
-        data = _read_windows(parent, segment.offset, segment.filesz, cancelled)
+        data = _read_windows(parent, segment.offset, segment.filesz, cancelled, notes)
         total += len(data)
         if data:
             regions.append(Region(segment.paddr, data, True, False, False, "load image"))
@@ -212,8 +228,12 @@ def elf_load_images(bv, *, cancelled: Cancelled = None, max_bytes: int = MAX_IMA
 
 
 def image_from_view(bv, *, protected: Sequence[Tuple[int, int]] = (), progress: Progress = None,
-                    cancelled: Cancelled = None, max_bytes: int = MAX_IMAGE_BYTES) -> MemoryImage:
+                    cancelled: Cancelled = None, max_bytes: int = MAX_IMAGE_BYTES,
+                    notes: Optional[List[str]] = None) -> MemoryImage:
     """Read the file-backed part of every segment (in windows) into a :class:`MemoryImage`.
+
+    A segment that is skipped or read short is logged at warn level and noted
+    in ``notes``, so the report can say which bytes were not analyzed.
 
     ``protected`` ranges (this plugin's own regions) are cut out, so an
     earlier run's RAM is never read as flash, and a segment that is exactly
@@ -236,15 +256,16 @@ def image_from_view(bv, *, protected: Sequence[Tuple[int, int]] = (), progress: 
         if backed == 0 or not getattr(segment, "readable", True):
             continue
         if total + backed > max_bytes:
-            log("warn", f"the view holds more than {max_bytes >> 20} MiB; the segment at {start:#x} is not read")
+            _note(notes, f"the view holds more than {max_bytes >> 20} MiB; the segment at {start:#x} ({backed} "
+                         "bytes) is not read")
             continue
-        data = _read_windows(bv, start, backed, cancelled)
+        data = _read_windows(bv, start, backed, cancelled, notes)
         total += len(data)
         if progress is not None:
             progress(f"Reading the view ({total >> 10} KiB)")
         regions.append(Region(start, data, bool(getattr(segment, "readable", True)),
                               bool(getattr(segment, "writable", False)), bool(getattr(segment, "executable", False))))
-    regions.extend(elf_load_images(bv, cancelled=cancelled, max_bytes=max(0, max_bytes - total)))
+    regions.extend(elf_load_images(bv, cancelled=cancelled, max_bytes=max(0, max_bytes - total), notes=notes))
     return MemoryImage(regions, unbacked=unbacked, protected=protected)
 
 
@@ -291,14 +312,17 @@ class ViewInputs:
     name_at: Callable[[int], Optional[str]]
     entries: List[int]
     default_thumb: bool
+    #: What could not be read from the view (skipped segments, short reads); added to the report.
+    notes: List[str] = field(default_factory=list)
 
 
 def view_inputs(bv, *, progress: Progress = None, cancelled: Cancelled = None) -> ViewInputs:
     protected = [(start, end) for _name, start, end in own_regions(bv)]
-    image = image_from_view(bv, protected=protected, progress=progress, cancelled=cancelled)
+    notes: List[str] = []
+    image = image_from_view(bv, protected=protected, progress=progress, cancelled=cancelled, notes=notes)
     entry = getattr(bv, "entry_point", None)
     entries = [entry] if isinstance(entry, int) and not isinstance(entry, bool) else []
-    return ViewInputs(image, view_symbols(bv), _name_at(bv), entries, default_thumb(bv))
+    return ViewInputs(image, view_symbols(bv), _name_at(bv), entries, default_thumb(bv), notes)
 
 
 def load_view_state(bv) -> State:
@@ -333,6 +357,8 @@ class ApplySummary:
     types: int = 0
     data_vars: int = 0
     data_vars_kept: int = 0
+    #: Entries past :data:`MAX_ENTRY_COMMENTS` that got no comment.
+    comments_skipped: int = 0
     errors: int = 0
     cancelled: bool = False
     reverted: bool = False
@@ -345,6 +371,9 @@ class ApplySummary:
                 ("Names set", self.symbols), ("Existing names kept", self.names_kept), ("Types defined", self.types),
                 ("Data variables typed", self.data_vars), ("Typed data kept", self.data_vars_kept),
                 (f"Errors (see the log; the first {MAX_LOGGED_ERRORS} are listed)", self.errors)]
+        if self.comments_skipped:
+            rows.append((f"Entries not commented (past the first {MAX_ENTRY_COMMENTS})",
+                         f"at least {self.comments_skipped}"))
         return [(label, str(value)) for label, value in rows]
 
 
@@ -684,6 +713,12 @@ def apply(bv, plans: Sequence[RegionPlan], recovery: Recovery, options: ApplyOpt
                     except Exception as exc:
                         _error(summary, f"could not create {plan.name}: {exc}")
                 _check_cancel(cancelled)
+                if len(recovery.entries) > MAX_ENTRY_COMMENTS:
+                    summary.comments_skipped = len(recovery.entries) - MAX_ENTRY_COMMENTS
+                    text = (f"only the first {MAX_ENTRY_COMMENTS} entries are commented; at least "
+                            f"{summary.comments_skipped} more entries get no comment")
+                    log("warn", text)
+                    summary.notes.append(text)
                 for count, entry in enumerate(recovery.entries[:MAX_ENTRY_COMMENTS]):
                     if count and not count % POLL_EDITS:
                         _check_cancel(cancelled)

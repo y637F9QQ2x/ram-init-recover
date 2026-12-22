@@ -1147,15 +1147,20 @@ def _nonzero(rng: random.Random, size: int) -> bytes:
 
 def gnu_firmware(*, order: str = "st_new", base: int = 0x08000000, ram: int = 0x20000000, data_size: int = 0x60,
                  bss_size: int = 0x120, ccm: bool = False, symbols: bool = False, vector: bool = True,
-                 seed: int = 3) -> Firmware:
-    """A GNU image whose reset handler copies ``.data`` and clears ``.bss`` in one of three literal orders."""
+                 seed: int = 3, flip: bool = False) -> Firmware:
+    """A GNU image whose reset handler copies ``.data`` and clears ``.bss`` in one of three literal orders.
+
+    ``flip``: the stack lies below the static data (as Knurling's flip-link links it): ``.data`` starts 4 KiB into
+    RAM, at the initial stack pointer.
+    """
     rng = _rng(seed)
     init = _nonzero(rng, data_size)
     ccm_init = _nonzero(rng, 0x20)
-    sdata, edata = ram, ram + data_size
+    sdata = ram + 0x1000 if flip else ram
+    edata = sdata + data_size
     sbss, ebss = edata, edata + bss_size
     sccm, eccm = 0x10000000, 0x10000020
-    estack = ram + 0x20000
+    estack = sdata if flip else ram + 0x20000
     names = {"nordic": ("__etext", "__data_start__", "__data_end__", "__bss_start__", "__bss_end__"),
              "cortex_m_rt": ("__sidata", "__sdata", "__edata", "__sbss", "__ebss")}.get(
         order, ("_sidata", "_sdata", "_edata", "_sbss", "_ebss"))
@@ -1288,6 +1293,68 @@ def gnu_firmware(*, order: str = "st_new", base: int = 0x08000000, ram: int = 0x
     syms: Dict[str, int] = {"Reset_Handler": labels["Reset_Handler"] | 1}
     if symbols:
         syms.update(dict(zip(names, (labels["data_init"], sdata, edata, sbss, ebss))))
+    return Firmware(base, data, labels, syms, expected, True)
+
+
+#: Where the second ``.data`` bank of :func:`section_table_firmware` executes (CCM-like RAM).
+SECOND_BANK = 0x10000000
+
+
+def section_table_firmware(*, layout: str = "cmsis", unit: int = 4, base: int = 0x08000000, ram: int = 0x20000000,
+                           data_size: int = 0x44, bank_size: int = 0x20, bss_size: int = 0x124, symbols: bool = False,
+                           seed: int = 5) -> Firmware:
+    """A GNU image whose reset handler walks a copy table (two ``.data`` banks) and a zero table (``.bss``).
+
+    ``layout`` ``cmsis`` loads the four bounds of ``__copy_table_start__`` to
+    ``__zero_table_end__``; ``nxp`` loads ``__data_section_table``, its end
+    and ``__bss_section_table_end`` (the zero table follows the copy table).
+    ``unit`` 4 stores word counts (CMSIS 5.6 and later), 1 byte sizes (older
+    CMSIS startup files, NXP).  Sizes are multiples of 4 bytes.
+    """
+    rng = _rng(seed)
+    init = _nonzero(rng, data_size)
+    bank = _nonzero(rng, bank_size)
+    sdata, sbss = ram, ram + data_size
+    asm = Asm()
+    _vector_table(asm, ram + 0x20000)
+    asm.align(4)
+    asm.label("Reset_Handler")
+    if layout == "nxp":
+        for reg, value in enumerate(("copy_table", "zero_table", "zero_table_end")):
+            thumb_ldr(asm, reg, value)
+    else:
+        for reg, value in enumerate(("copy_table", "zero_table", "zero_table", "zero_table_end")):
+            thumb_ldr(asm, reg, value)
+    asm.t32(lambda a, L: T32.bl(a, L["main"]))
+    asm.t16(T16.BX_LR)
+    asm.pool()
+    _default_handler(asm, True)
+    null_routine(asm, "v7m", "main")
+    asm.align(4)
+    asm.label("copy_table")
+    for source, dst, size in (("data_init", sdata, data_size), ("bank_init", SECOND_BANK, bank_size)):
+        asm.word(source)
+        asm.word(dst)
+        asm.word(size // unit)
+    asm.label("zero_table")
+    asm.word(sbss)
+    asm.word(bss_size // unit)
+    asm.label("zero_table_end")
+    asm.label("data_init")
+    asm.raw(init)
+    asm.align(4)
+    asm.label("bank_init")
+    asm.raw(bank)
+    asm.align(4)
+    data, labels = asm.assemble(base)
+    expected = [(sdata, init), (SECOND_BANK, bank), (sbss, bytes(bss_size))]
+    syms: Dict[str, int] = {"Reset_Handler": labels["Reset_Handler"] | 1}
+    if symbols:
+        names = ("__data_section_table", "__data_section_table_end", "__bss_section_table",
+                 "__bss_section_table_end") if layout == "nxp" else (
+            "__copy_table_start__", "__copy_table_end__", "__zero_table_start__", "__zero_table_end__")
+        syms.update(dict(zip(names, (labels["copy_table"], labels["zero_table"], labels["zero_table"],
+                                     labels["zero_table_end"]))))
     return Firmware(base, data, labels, syms, expected, True)
 
 

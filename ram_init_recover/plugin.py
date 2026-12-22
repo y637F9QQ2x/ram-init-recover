@@ -28,6 +28,8 @@ __all__ = ["COMMANDS", "MENU", "SETTINGS", "SETTINGS_GROUP", "Options", "Recover
 MENU = "RAM Init Recovery"
 SETTINGS_GROUP = "ram_init_recover"
 MAX_REGION_MIB = MAX_REGION_LIMIT >> 20
+#: Warnings of one analysis written to the log at most (the report lists more).
+MAX_LOGGED_WARNINGS = 50
 
 _REGISTERED = False
 _RUNNING: Set[object] = set()
@@ -238,8 +240,8 @@ class _Task(bn.BackgroundTaskThread):
             progress=self._progress, cancelled=self._cancelled)
         if summary.cancelled:
             raise AnalysisCancelled("cancelled")
-        for note in summary.notes:
-            adapter.log("info", note)
+        for note in summary.unlogged_notes():  # a degraded result (an untyped table) must not hide at info level
+            adapter.log("warn", note)
         return summary.rows()
 
     def _finish(self, recovery: Recovery, title: str, applied: Sequence[Tuple[str, str]], report: bool) -> None:
@@ -247,8 +249,11 @@ class _Task(bn.BackgroundTaskThread):
         adapter.log("info", f"{name}: {len(recovery.tables)} init tables, {len(recovery.entries)} entries, "
                             f"{len(recovery.applicable)} applicable" +
                     (f"; {self.summary.regions} memory regions created" if self.summary is not None else ""))
-        for warning in recovery.warnings[:50]:
+        for warning in recovery.warnings[:MAX_LOGGED_WARNINGS]:
             adapter.log("warn", warning)
+        if len(recovery.warnings) > MAX_LOGGED_WARNINGS:
+            adapter.log("warn", f"at least {len(recovery.warnings) - MAX_LOGGED_WARNINGS} more warnings are not "
+                                "logged; see the report")
         if report:
             adapter.show_report(self.bv, title, markdown(recovery, title, applied),
                                 plaintext(recovery, title, applied))

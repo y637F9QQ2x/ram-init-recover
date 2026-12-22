@@ -26,7 +26,14 @@ visible in the linear view and can be typed, and pointers stored in initialized 
   `__data_start__`, `__data_end__`, `__bss_start__`, `__bss_end__`), the Rust `cortex-m-rt` script (`__sidata`,
   `__sdata`, `__edata`, `__sbss`, `__ebss`) and Microchip (Atmel) ASF scripts (`_etext`, `_srelocate`,
   `_erelocate`, `_szero`, `_ezero`), or from the reset handler's literal loads (`.bss` cleared after or before
-  `.data`, and an empty `.data`).
+  `.data`, an empty `.data`, and the stack placed below `.data` as Knurling's `flip-link` does).
+- **CMSIS copy and zero tables and the NXP global section table**: the `{source, destination, count}` and
+  `{destination, count}` records between `__copy_table_start__`/`__copy_table_end__` and
+  `__zero_table_start__`/`__zero_table_end__` (CMSIS `__cmsis_start` and the CMSIS device startup files), and
+  between `__data_section_table`/`__data_section_table_end` and `__bss_section_table`/`__bss_section_table_end`
+  (MCUXpresso `ResetISR`), from their symbols or from the reset handler's literal loads of the table bounds. Word
+  counts (CMSIS 5.6 and later) and byte sizes (older CMSIS startup files, NXP) are told apart by the records;
+  a table that fits both readings is reported, not applied.
 - **ELF and AXF files**: segments that load at another address than they execute are read from the file at
   their load address, so the startup code's copies and compressed data can be followed; a destination the file
   already fills is skipped when it holds the same bytes and replaced when it holds others (the compressed stream
@@ -88,6 +95,26 @@ The view's metadata key `ram_init_recover.state` records what was created (read 
 by their name prefix, tags by their type and comment lines by their prefix, so it works on databases whose state
 was lost.
 
+## Scripting
+
+The analysis can run from a script or the Python console (also headless). Put the plugin folder on `sys.path`
+and use the task class the menu commands use:
+
+```python
+import sys
+sys.path.insert(0, "<user plugins folder>/ram-init-recover")
+from ram_init_recover.plugin import RecoverTask
+
+task = RecoverTask(bv, "report")  # "apply" also creates the regions, as Recover RAM Init does
+task.start()
+task.join()
+recovery = task.recovery  # None when the view was refused (the log says why)
+```
+
+`task.recovery` is a `Recovery` (`ram_init_recover/core/model.py`): `tables` and `entries` (each entry's
+`kind`, `src`, `dst`, `size`, `status` and, for applicable copies, its bytes in `data`) and `warnings`. With
+`"report"` the view is not changed. Other modules of the package are internal and may change.
+
 ## How it works
 
 1. **Read the view.** The file-backed part of every segment is read in 1 MiB windows. The plugin's own regions
@@ -120,9 +147,17 @@ was lost.
    `Reset_Handler`, `_start` or the vector table's reset vector) is read for three consecutive literal loads
    holding one address in the file and two RAM addresses (the `.data` copy) with two RAM addresses after or
    before them (the `.bss` fill). With a vector table, the main `.data` and `.bss` ranges must lie below the
-   initial stack pointer; further copies (data for CCM or ITCM) may lie anywhere outside the file. Loads that fit
-   more than one reading are reported, not applied, and startup code that writes RAM a table found otherwise
-   also writes is reported and not used.
+   initial stack pointer, or (the stack below the static data, as Knurling's `flip-link` links Rust firmware)
+   `.data` must start at the initial stack pointer (within 8 bytes) and `.bss` lie above it; further copies (data
+   for CCM or ITCM) may lie anywhere outside the file. A copy that fits only when the stack pointer is ignored is
+   reported, not applied. Loads that fit more than one reading are reported, not applied, and startup code that
+   writes RAM a table found otherwise also writes is reported and not used. CMSIS and NXP section tables are read
+   from their symbols or, without them, from two literal loads bounding 12-byte records followed by the bounds
+   of 8-byte records; a table read from code must lie in the file, hold at least one copy and one zero record,
+   copy from the file to word-aligned RAM outside the file (not the peripheral or system address ranges) and
+   write no byte twice. Each table is read with word counts and with byte sizes (a byte size must be a multiple
+   of 4); when both fit, linker symbols naming one of the ranges decide, otherwise the table is reported as
+   ambiguous. Ranges the `.data`/`.bss` symbols already name are applied once.
 6. **Apply.** One memory region per applicable entry, in the order the startup code runs them; where two
    entries write the same RAM, the later one wins, as at run time, and the report lists the overlap.
 
@@ -159,10 +194,12 @@ Under `Settings > RAM Init Recovery`:
   relative to the static base, and armlink tables whose handler words are not absolute addresses. The README of
   flowswitch's elf-data-compress says its LZ77RLE format is the one some IAR and Arm Compiler versions produce;
   IAR `lz77` records are not decoded as format A because no IAR-built image was available to confirm it.
-- Not covered: CMSIS multi-section `__copy_table_start__`/`__zero_table_start__` tables, NXP global section
-  tables, C-coded copy loops of a raw image whose literal loads do not follow the shapes above, the startup
-  code of an ELF file without its linker symbols (the view already maps `.data`), and big-endian or 64-bit
-  images.
+- CMSIS and NXP section tables and the `flip-link` layout are checked on synthetic images only; the order of
+  the table bound loads in the reset handler follows the CMSIS and MCUXpresso startup code (copy table bounds,
+  then the zero table bounds), and other orders are not recognized without symbols.
+- Not covered: C-coded copy loops of a raw image whose literal loads do not follow the shapes above, the
+  startup code of an ELF file without its linker symbols (the view already maps `.data`), and big-endian or
+  64-bit images.
 - Handler recognition without names covers common routine shapes; a handler it does not recognize is reported
   with a hint. Name the routine with its library name (for example `__scatterload_copy`) and run the command
   again. A table found by the scan needs at least one handler recognized as a zero-init or decompression
@@ -171,6 +208,13 @@ Under `Settings > RAM Init Recovery`:
 - A raw image is scanned up to 256 MiB, with budgets on the candidate anchors, the entries and records checked
   and the bytes decoded; zero fills are applied up to 1 GiB in all. The report says when a budget stopped the
   search, and the linker symbols and startup code are still read after a scan budget ran out.
+- Further fixed limits, each reported when it is reached: at most 1 GiB of the view's bytes is read; one
+  analysis keeps at most 256 tables found by the scan and 16384 entries; an armlink table holds at most 1024
+  entries, an IAR table found by the scan at most 32 records (64 KiB for any IAR table), and a CMSIS or NXP
+  table at most 256 records per part; at most 16
+  references to a scanned table anchor are followed (the report names anchors with more); at most 10000 entries
+  get a comment; the view's state records at most 100000 items per list; the log shows at most 50 warnings and
+  the report at most 200, each with the count of the rest.
 
 ## Prior art
 

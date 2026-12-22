@@ -47,3 +47,15 @@ def test_merge():
     merged = merge_states(GOOD, other)
     assert merged.regions == GOOD.regions + ("ram_init_recover/b",)
     assert merged.tags == (0x20000000, 0x30000000) and merged.types == ("ScatterloadEntry", "IarInitRecord")
+
+
+def test_merge_overflow_counts_what_the_cap_leaves_out(monkeypatch):
+    from ram_init_recover.core import state as state_module
+
+    first = State(regions=("ram_init_recover/a", "ram_init_recover/b"), tags=(1, 2))
+    second = State(regions=("ram_init_recover/b", "ram_init_recover/c"), tags=(3,), types=("T",))
+    assert state_module.merge_overflow(first, second) == 0
+    monkeypatch.setattr(state_module, "MAX_ITEMS", 2)
+    merged = merge_states(first, second)
+    assert merged.regions == ("ram_init_recover/a", "ram_init_recover/b") and merged.tags == (1, 2)
+    assert state_module.merge_overflow(first, second) == 2  # one region and one tag are cut

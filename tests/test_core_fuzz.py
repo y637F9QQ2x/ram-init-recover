@@ -29,7 +29,7 @@ import pytest
 
 import fwgen
 import lzenc
-from ram_init_recover.core import armlink, elf, gcc, handlers, iar, insn, lz, recover, report, scan, state
+from ram_init_recover.core import armlink, elf, gcc, handlers, iar, insn, lz, recover, report, scan, sectab, state
 from ram_init_recover.core.errors import LimitError, ParseError
 from ram_init_recover.core.image import ADDRESS_LIMIT, MemoryImage, Region
 from ram_init_recover.core.model import (BACKED, COPY, KINDS, LZ_COMPLEX, LZ_RLE, OK, ZERO, AnalysisOptions, Budget,
@@ -266,6 +266,36 @@ def test_fuzz_gnu_startup():
         return _summary(table) + warnings + notes + [_summary(t) for t in tables]
 
     _run(target, 15)
+
+
+def test_fuzz_section_tables():
+    """CMSIS and NXP section tables from mutated startup code, tables and symbols: only ParseError/LimitError, and
+    every table that comes back writes no RAM twice."""
+    images = [fwgen.section_table_firmware(layout=layout, unit=unit, symbols=True)
+              for layout, unit in (("cmsis", 4), ("cmsis", 1), ("nxp", 1))]
+
+    def target(rng):
+        fw = rng.choice(images)
+        start, end = fw.labels["Reset_Handler"] - fw.base, fw.labels["data_init"] - fw.base
+        data = mutate(rng, fw.data, (start, end))
+        image = MemoryImage([Region(fw.base, data, executable=True)])
+        table, warnings = sectab.match_startup(image, fw.labels["Reset_Handler"], True, Budget(), max_region=1 << 16)
+        symbols = {name: [rng.choice((addr, addr + rng.choice((-12, -8, -4, 4, 8)), rng.randrange(1 << 32)))
+                          for _ in range(rng.choice((1, 1, 1, 2)))]
+                   for name, addr in fw.symbols.items() if rng.random() < 0.9}
+        known = [(RAM, RAM + rng.choice((0x44, 0x110))), (rng.randrange(1 << 32), rng.randrange(1 << 32))]
+        tables, notes = sectab.from_symbols(symbols, image, Budget(), max_region=1 << 16, known=known)
+        if table is not None:
+            live = sorted((e.dst, e.end) for e in table.entries if e.size)
+            assert all(a[1] <= b[0] for a, b in zip(live, live[1:]))
+        out = _summary(table) + warnings + notes + [_summary(t) for t in tables]
+        if rng.random() < 0.5:  # the whole analysis over the same input
+            recovery = recover.analyze(image, symbols=symbols if rng.random() < 0.5 else {}, name_at=None, entries=[],
+                                       default_thumb=True, options=AnalysisOptions(max_region=1 << 16))
+            out.append(_result(recovery))
+        return out
+
+    _run(target, 29)
 
 
 def test_fuzz_gnu_symbol_families_mixed():

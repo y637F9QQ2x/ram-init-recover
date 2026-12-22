@@ -296,3 +296,48 @@ def test_view_read_notes_reach_the_report():
     assert "could be read; at least 0x4 bytes there are not analyzed" in contents
     assert "could be read; at least 0x4 bytes there are not analyzed" in plain
     assert any("not analyzed" in w for w in task.recovery.warnings)
+
+
+def test_apply_notes_are_logged_as_warnings_once_and_reported():
+    fw = fwgen.armlink_firmware()
+    view = firmware_view(fw)
+    type_obj = view.parse_types_from_string("struct ScatterloadEntry { uint32_t a; };").types["ScatterloadEntry"]
+    view.define_user_type("ScatterloadEntry", type_obj)
+    task = plugin.recover_command(view)
+    assert task.completed
+    note = "the existing type ScatterloadEntry was kept, so the table is not typed"
+    assert [level for level, text, _g in bn.LOG if text == note] == ["warn"]
+    (_view, _title, contents, plain) = bn.REPORTS[-1]
+    assert f"| Note | {note} |" in contents and f"Note: {note}" in plain
+
+
+def test_entry_comment_cap_note_is_logged_once(monkeypatch):
+    fw = fwgen.armlink_firmware(items=[fwgen.Item("zero", 0x10, RAM + 0x10 * i) for i in range(12)])
+    view = firmware_view(fw)
+    monkeypatch.setattr(adapter, "MAX_ENTRY_COMMENTS", 10)
+    task = plugin.recover_command(view)
+    assert task.completed and task.summary.comments_skipped > 0
+    assert len([text for _l, text, _g in bn.LOG if "more entries get no comment" in text]) == 1
+    (_view, _title, contents, _plain) = bn.REPORTS[-1]
+    assert "| Note | only the first" not in contents and "| Entries not commented (past the first 10) |" in contents
+
+
+def test_warnings_past_the_log_cap_are_counted(monkeypatch):
+    from dataclasses import replace
+
+    fw = fwgen.armlink_firmware()
+    view = firmware_view(fw)
+    original = plugin.analyze
+
+    def noisy(*args, **kwargs):
+        recovery = original(*args, **kwargs)
+        return replace(recovery, warnings=tuple(f"warning {i}" for i in range(plugin.MAX_LOGGED_WARNINGS + 7)))
+
+    monkeypatch.setattr(plugin, "analyze", noisy)
+    task = plugin.report_command(view)
+    assert task.completed
+    logged = [text for level, text, _g in bn.LOG if level == "warn" and text.startswith("warning ")]
+    assert len(logged) == plugin.MAX_LOGGED_WARNINGS
+    assert any(text == "at least 7 more warnings are not logged; see the report" for _l, text, _g in bn.LOG)
+    (_view, _title, contents, _plain) = bn.REPORTS[-1]
+    assert f"warning {plugin.MAX_LOGGED_WARNINGS + 6}" in contents

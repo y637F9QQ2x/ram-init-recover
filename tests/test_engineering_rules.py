@@ -28,7 +28,7 @@ CORE_FILES = _python_files(os.path.join(PACKAGE, "core"))
 TEST_FILES = _python_files(os.path.join(ROOT, "tests"))
 BN_FILES = {os.path.join(PACKAGE, name) for name in ("bn_adapter.py", "plugin.py")}
 CORE_MODULES = ("armlink", "elf", "errors", "gcc", "handlers", "iar", "image", "insn", "lz", "model", "reader",
-                "recover", "report", "scan", "state")
+                "recover", "report", "scan", "sectab", "state")
 
 
 def _rel(path: str) -> str:
@@ -110,37 +110,66 @@ def test_entry_point_has_the_required_shape():
 DANGEROUS_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
 DANGEROUS_MODULES = {"subprocess", "socket", "ssl", "urllib", "http", "ftplib", "smtplib", "telnetlib", "xmlrpc",
                      "requests", "pickle", "marshal", "shelve", "ctypes", "multiprocessing", "webbrowser", "asyncio"}
-DANGEROUS_OS = {"system", "popen", "startfile", "remove", "unlink"}
+DANGEROUS_OS = {"system", "popen", "startfile", "remove", "unlink", "rmdir", "removedirs", "rename", "renames",
+                "replace", "kill", "killpg"}
 #: Whole families: os.spawnl/spawnv/spawnle/..., os.execv/execvp/execle/..., os.posix_spawn(p), os.fork/forkpty.
 DANGEROUS_OS_PREFIXES = ("spawn", "exec", "posix_spawn", "fork")
+#: shutil functions that delete or move files.
+DANGEROUS_SHUTIL = {"rmtree", "move"}
+#: Methods that delete or write files whatever object they are called on (pathlib.Path and the like).
+DANGEROUS_METHODS = {"unlink", "rmdir", "write_text", "write_bytes"}
 
 
 def _dangerous_os(name: str) -> bool:
     return name in DANGEROUS_OS or name.startswith(DANGEROUS_OS_PREFIXES)
 
 
+def _module_names(tree: ast.AST, module: str) -> set:
+    """The names ``module`` is bound to in ``tree``: its own name and every ``import <module> as <alias>``."""
+    names = {module}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(alias.asname for alias in node.names if alias.name == module and alias.asname)
+    return names
+
+
+def _dangerous_member(module: str, name: str) -> bool:
+    if module == "os":
+        return _dangerous_os(name)
+    if module == "shutil":
+        return name in DANGEROUS_SHUTIL
+    if module == "builtins":
+        return name in DANGEROUS_CALLS
+    return module == "importlib" and name == "import_module"
+
+
 def _forbidden(tree: ast.AST) -> list:
     """What in ``tree`` runs dynamic code, starts processes, deletes files or opens the network."""
     problems = []
+    owners = {}
+    for module in ("os", "shutil", "builtins", "importlib"):
+        owners.update((name, module) for name in _module_names(tree, module))
     for level, module, names in _imports(tree):
         if not level and module.split(".")[0] in DANGEROUS_MODULES:
             problems.append(f"imports {module}")
-        if not level and module == "os":
-            problems += [f"imports os.{name}" for name in names if _dangerous_os(name)]
-        if not level and module == "builtins":
-            problems += [f"imports builtins.{name}" for name in names if name in DANGEROUS_CALLS]
+        if not level and module in ("os", "shutil", "builtins", "importlib"):
+            problems += [f"imports {module}.{name}" for name in names if _dangerous_member(module, name)]
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Name) and func.id in DANGEROUS_CALLS:
                 problems.append(f"{node.lineno} calls {func.id}")
-            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-                if func.value.id == "os" and _dangerous_os(func.attr):
-                    problems.append(f"{node.lineno} calls os.{func.attr}")
-                if func.value.id == "builtins" and func.attr in DANGEROUS_CALLS:
-                    problems.append(f"{node.lineno} calls builtins.{func.attr}")
-                if func.value.id == "importlib" and func.attr == "import_module":
-                    problems.append(f"{node.lineno} calls importlib.import_module")
+            if isinstance(func, ast.Name) and func.id == "getattr" and len(node.args) >= 2 and \
+                    isinstance(node.args[0], ast.Name) and isinstance(node.args[1], ast.Constant) and \
+                    isinstance(node.args[1].value, str):
+                owner, name = node.args[0].id, node.args[1].value
+                if owner in owners and _dangerous_member(owners[owner], name):
+                    problems.append(f"{node.lineno} looks up {owner}.{name}")
+            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and \
+                    func.value.id in owners and _dangerous_member(owners[func.value.id], func.attr):
+                problems.append(f"{node.lineno} calls {owners[func.value.id]}.{func.attr}")
+            elif isinstance(func, ast.Attribute) and func.attr in DANGEROUS_METHODS:
+                problems.append(f"{node.lineno} calls .{func.attr}")
     return problems
 
 
@@ -157,6 +186,25 @@ def test_the_forbidden_call_check_catches_indirect_forms():
     assert problems == ["imports os.execvp", "imports builtins.eval", "4 calls builtins.eval",
                         "5 calls os.posix_spawnp", "6 calls os.forkpty", "7 calls os.spawnvpe"]
     assert _forbidden(ast.parse("import os\nos.path.exists(p)\nos.getcwd()\n")) == []
+
+
+def test_the_forbidden_call_check_follows_aliases_file_deletes_and_lookups():
+    snippet = ("import os as _os, shutil as sh, importlib as il\nfrom shutil import rmtree, move\n"
+               "from importlib import import_module\nimport pathlib\n"
+               "_os.system(c)\n_os.rename(a, b)\n_os.replace(a, b)\n_os.rmdir(d)\n_os.removedirs(d)\n_os.kill(1, 9)\n"
+               "sh.rmtree(d)\nsh.move(a, b)\ngetattr(_os, 'system')(c)\ngetattr(os, 'popen')\n"
+               "pathlib.Path(p).unlink()\np.rmdir()\np.write_text(t)\np.write_bytes(b)\nil.import_module(m)\n"
+               "getattr(builtins, 'eval')\n")
+    assert sorted(_forbidden(ast.parse(snippet))) == sorted([
+        "imports shutil.rmtree", "imports shutil.move", "imports importlib.import_module",
+        "5 calls os.system", "6 calls os.rename", "7 calls os.replace", "8 calls os.rmdir", "9 calls os.removedirs",
+        "10 calls os.kill", "11 calls shutil.rmtree", "12 calls shutil.move", "13 looks up _os.system",
+        "14 looks up os.popen", "15 calls .unlink", "16 calls .rmdir", "17 calls .write_text", "18 calls .write_bytes",
+        "19 calls importlib.import_module", "20 looks up builtins.eval"])
+    harmless = ("import os as _os\nimport os.path as osp\ntext.replace('a', 'b')\nname.rename\n"
+                "_os.path.join(a, b)\nosp.join(a)\ngetattr(_os, 'getcwd')()\ngetattr(obj, 'system')\n"
+                "import shutil\nshutil.which('x')\n")
+    assert _forbidden(ast.parse(harmless)) == []
 
 
 @pytest.mark.parametrize("path", CORE_FILES, ids=_rel)

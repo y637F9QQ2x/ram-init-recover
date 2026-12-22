@@ -23,7 +23,7 @@ import dataclasses
 from dataclasses import dataclass
 from typing import Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
-from . import armlink, gcc, handlers, iar
+from . import armlink, gcc, handlers, iar, sectab
 from .errors import AnalysisCancelled, LimitError, ParseError
 from .image import ADDRESS_LIMIT, MemoryImage
 from .insn import ReferenceIndex, dispatches, features, routine_refs
@@ -44,8 +44,10 @@ ENTRY_SYMBOLS = ("Reset_Handler", "_start")
 SYMBOL_NAMES = (TABLE_BASE, TABLE_LIMIT, "__scatterload", "__scatterload_rt2", "__main",
                 "__iar_data_init3", "__iar_program_start") + tuple(n for n, _k in handlers.HANDLER_NAMES) + (
     "__decompress0", "__iar_zero_init3", "__iar_copy_init3", "__iar_lz77_init3", "__iar_packbits_init3") + \
-    tuple(name for _label, names in gcc.FAMILIES for name in names) + ENTRY_SYMBOLS
+    tuple(name for _label, names in gcc.FAMILIES for name in names) + sectab.SYMBOL_NAMES + ENTRY_SYMBOLS
 MAX_LISTED_OVERLAPS = 50
+#: Anchor pairs with unfollowed references that the report names at most.
+MAX_LISTED_CAPPED = 20
 #: Tables the anchor scan accepts at most (real images hold one).
 MAX_TABLES = 256
 #: Entries one analysis keeps at most (real images hold a few dozen).
@@ -103,6 +105,8 @@ class _Context:
         self.iar_memo = iar.ScanMemo()
         self.references: Optional[ReferenceIndex] = None
         self.walked: Dict[Tuple[int, bool], bool] = {}
+        #: Scanned anchor pairs refused while references to them were left unfollowed: anchor address -> how many.
+        self.capped: Dict[int, int] = {}
         self.anchors = 0
 
     def cancel_point(self) -> None:
@@ -170,6 +174,10 @@ class _Context:
             found = any(dispatches(self.image, addr, thumb, through_entry=through_entry, budget=self.budget)
                         for addr, thumb, _kind in refs[:MAX_REFERENCES])
             self.walked[key] = found
+            unfollowed = max(0, len(refs) - MAX_REFERENCES) + self.references.dropped_at(at) + \
+                self.references.dropped_at(at + 4)
+            if not found and unfollowed:
+                self.capped[at] = max(self.capped.get(at, 0), unfollowed)
         return found
 
     def finish(self, table: InitTable) -> InitTable:
@@ -397,7 +405,10 @@ def _gnu_tables(ctx: _Context, symbols: Symbols, entries: Sequence[int], others:
     (in one table or across the tables of aliased families) adds nothing and
     is dropped quietly.  Startup code that disagrees with the symbols, or
     that writes RAM a table found otherwise also writes, is reported and not
-    used.
+    used.  CMSIS and NXP section tables (:mod:`.sectab`) are read from their
+    symbols or, without them, from the startup routines; their ranges that the
+    single-section symbols already name are dropped, and the same checks apply
+    to the rest.
     """
     budget = ctx.budget.fresh()
     ctx.budgets.append(budget)
@@ -405,11 +416,16 @@ def _gnu_tables(ctx: _Context, symbols: Symbols, entries: Sequence[int], others:
     warnings.extend(notes)
     symbol_tables = [load_payloads(t, ctx.image, budget, max_region=ctx.max_region, should_cancel=ctx.should_cancel)
                      for t in symbol_tables]
+    known = {(e.dst, e.end) for t in symbol_tables for e in t.entries}
     sp = ctx.vector[0] if ctx.vector is not None else None
     matched: List[InitTable] = []
+    sections: List[InitTable] = []
     keys: Set[Tuple[Tuple[str, int, int, int], ...]] = set()
     try:
-        for routine in _routines(ctx, symbols, entries, warnings):
+        sections, notes = sectab.from_symbols(symbols, ctx.image, budget, max_region=ctx.max_region, known=known)
+        warnings.extend(notes)
+        routines = _routines(ctx, symbols, entries, warnings)
+        for routine in routines:
             ctx.cancel_point()
             thumb = bool(ctx.thumb or routine & 1)
             table, notes = gcc.match_startup(ctx.image, routine & ~1 if thumb else routine, thumb, sp, budget,
@@ -418,6 +434,16 @@ def _gnu_tables(ctx: _Context, symbols: Symbols, entries: Sequence[int], others:
             if table is not None and _entry_key(table) not in keys:
                 keys.add(_entry_key(table))
                 matched.append(table)
+        if not sections and not any(name in symbols and symbols[name] for name in sectab.SYMBOL_NAMES):
+            for routine in routines:
+                ctx.cancel_point()
+                thumb = bool(ctx.thumb or routine & 1)
+                table, notes = sectab.match_startup(ctx.image, routine & ~1 if thumb else routine, thumb, budget,
+                                                    max_region=ctx.max_region, known=known)
+                warnings.extend(notes)
+                if table is not None and _entry_key(table) not in keys:
+                    keys.add(_entry_key(table))
+                    sections.append(table)
     except LimitError as exc:
         if budget.spent is None:
             raise
@@ -431,9 +457,12 @@ def _gnu_tables(ctx: _Context, symbols: Symbols, entries: Sequence[int], others:
     symbol_ranges = _Ranges(e for t in symbol_tables for e in t.entries)
     other_ranges = _Ranges(e for t in others for e in t.entries)
     kept: List[InitTable] = []
-    for table in matched:
+    for table, section in [(t, False) for t in matched] + [(t, True) for t in sections]:
         if all(_range_key(e) in symbol_keys for e in table.entries):
             continue  # the symbols name every range the startup code writes
+        if section:  # a section table also lists the ranges the single-section symbols name
+            table = dataclasses.replace(table, entries=tuple(e for e in table.entries
+                                                             if _range_key(e) not in symbol_keys))
         if symbol_ranges.overlaps(table):
             warnings.append(f"the {table.anchor} and the linker symbols disagree; the symbols are used")
             continue
@@ -487,7 +516,20 @@ def _cap_zero_fill(entries: List[InitEntry], warnings: List[str]) -> List[InitEn
     return out
 
 
+def _capped_warnings(ctx: _Context) -> List[str]:
+    """The scanned anchor pairs refused while some references to them were not followed (a table may be missed)."""
+    out = [f"the anchor pair at {at:#x} has at least {count} more PC-relative references than the "
+           f"{MAX_REFERENCES} followed, and none of those calls through the table; a table it bounds may be missed "
+           "(run Scan Startup Code Here on the routine that loads it)"
+           for at, count in sorted(ctx.capped.items())[:MAX_LISTED_CAPPED]]
+    if len(ctx.capped) > MAX_LISTED_CAPPED:
+        out.append(f"at least {len(ctx.capped) - MAX_LISTED_CAPPED} more anchor pairs with unfollowed references are "
+                   "not listed")
+    return out
+
+
 def _recovery(ctx: _Context, tables: List[InitTable], warnings: List[str]) -> Recovery:
+    warnings = list(warnings) + _capped_warnings(ctx)
     unique: List[InitTable] = []
     seen: Set[Tuple[str, int, int, Tuple[Tuple[str, int, int, int], ...]]] = set()
     for table in tables:
@@ -624,6 +666,11 @@ def scan_startup_at(image: MemoryImage, addr: int, *, name_at: NameAt, default_t
         warnings.extend(notes)
         if gnu is not None:
             tables.append(load_payloads(gnu, image, ctx.budget, max_region=ctx.max_region,
+                                        should_cancel=should_cancel))
+        sections, notes = sectab.match_startup(image, routine, thumb, ctx.budget, max_region=ctx.max_region)
+        warnings.extend(notes)
+        if sections is not None:
+            tables.append(load_payloads(sections, image, ctx.budget, max_region=ctx.max_region,
                                         should_cancel=should_cancel))
     except LimitError as exc:
         if not ctx.budget_spent(exc):

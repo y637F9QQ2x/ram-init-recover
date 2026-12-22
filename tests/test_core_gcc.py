@@ -211,3 +211,49 @@ def test_a_symbol_with_several_addresses_skips_only_the_range_it_bounds():
                                          "_sbss": [RAM + 4], "_ebss": [RAM + 8]}, image, max_region=MAX)
     assert warnings == ["_sidata names 2 addresses, so it is not used; the ST range it bounds is skipped"]
     assert [(e.kind, e.status) for e in tables[0].entries] == [(ZERO, OK)]  # the rest of the family is used
+
+
+# --------------------------------------------------------------------------- flip-link: the stack below the data
+
+
+@pytest.mark.parametrize("order", fwgen.GNU_ORDERS)
+def test_flipped_layout_reset_handler(order):
+    fw = fwgen.gnu_firmware(order=order, flip=True)
+    image = fw.image()
+    sp = RAM + 0x1000
+    table, warnings = gcc.match_startup(image, fw.labels["Reset_Handler"], True, sp, Budget(), max_region=MAX)
+    assert not warnings and table is not None
+    assert _ram(_loaded(table, image)) == fw.ram()
+    recovery = recover.analyze(image, symbols=fw.symbol_map(), name_at=fw.name_at(), entries=[], default_thumb=True,
+                               options=AnalysisOptions())
+    assert fwgen.ram_after(recovery, fw) == fw.ram()
+
+
+def test_flipped_layout_rules():
+    sp = RAM + 0x1000
+    cases = (
+        ([sp, sp + 0x40, "init", sp + 0x40, sp + 0x100], [(COPY, sp, 0x40), (ZERO, sp + 0x40, 0xC0)]),
+        ([sp + 8, sp + 0x48, "init", sp + 0x48, sp + 0x100], [(COPY, sp + 8, 0x40), (ZERO, sp + 0x48, 0xB8)]),
+        ([sp + 0x40, sp + 0x80, sp, sp + 0x40, "init"], [(COPY, sp, 0x40), (ZERO, sp + 0x40, 0x40)]),  # .bss first
+        ([sp, sp + 0x40, "init", sp - 0x40, sp + 0x100], [(COPY, sp, 0x40)]),  # a zero range from below the stack
+    )
+    for values, expected in cases:
+        image, labels = _routine(values)
+        table, warnings = gcc.match_startup(image, labels["start"], True, sp, Budget(), max_region=MAX)
+        assert not warnings and [(e.kind, e.dst, e.size) for e in table.entries] == expected, values
+    image, labels = _routine(["init", sp, sp, sp, sp + 0x40])  # an empty .data at the stack pointer
+    table, _ = gcc.match_startup(image, labels["start"], True, sp, Budget(), max_region=MAX)
+    assert [(e.kind, e.status) for e in table.entries] == [(COPY, SKIPPED), (ZERO, OK)]
+
+
+@pytest.mark.parametrize("values", [
+    [RAM + 0x1100, RAM + 0x1140, "init", RAM + 0x1140, RAM + 0x1200],  # .data far above the stack pointer
+    [RAM + 0xF00, RAM + 0x1040, "init"],                                # .data across the stack pointer
+], ids=["far-above", "across"])
+def test_a_copy_that_fits_only_without_the_stack_pointer_is_reported(values):
+    sp = RAM + 0x1000
+    image, labels = _routine(values)
+    table, warnings = gcc.match_startup(image, labels["start"], True, sp, Budget(), max_region=MAX)
+    assert table is None and len(warnings) == 1
+    assert f"does not fit the initial stack pointer {sp:#x}" in warnings[0] and "nothing is applied" in warnings[0]
+    assert gcc.match_startup(image, labels["start"], True, None, Budget(), max_region=MAX)[0] is not None

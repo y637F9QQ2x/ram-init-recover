@@ -744,3 +744,36 @@ def test_entries_past_the_comment_cap_are_counted(monkeypatch):
     again = adapter.apply(firmware_view(fw), recover.plan(recovery), recovery, adapter.ApplyOptions())
     assert again.comments_skipped == 0 and not any(label.startswith("Entries not commented")
                                                    for label, _v in again.rows())
+
+
+def test_notes_become_report_rows_once_and_logged_notes_do_not(monkeypatch):
+    fw = fwgen.armlink_firmware()
+    view = firmware_view(fw)
+    type_obj = view.parse_types_from_string("struct ScatterloadEntry { uint32_t a; };").types["ScatterloadEntry"]
+    view.define_user_type("ScatterloadEntry", type_obj)
+    summary, _recovery = _apply(view)
+    note = "the existing type ScatterloadEntry was kept, so the table is not typed"
+    summary.notes.append(note)  # a repeated note is listed once
+    assert summary.unlogged_notes() == [note]
+    assert [value for label, value in summary.rows() if label == "Note"] == [note]
+    summary.logged_notes.append(note)
+    assert summary.unlogged_notes() == [] and not any(label == "Note" for label, _v in summary.rows())
+
+
+def test_a_state_past_the_item_cap_is_noted(monkeypatch):
+    from ram_init_recover.core import state as state_module
+
+    fw = _zero_firmware(6)
+    view = firmware_view(fw)
+    monkeypatch.setattr(state_module, "MAX_ITEMS", 3)
+    monkeypatch.setattr(adapter, "MAX_ITEMS", 3)
+    summary, _recovery = _apply(view)
+    assert summary.state_items_dropped > 0
+    rows = dict(summary.rows())
+    assert rows["Items the view's state does not record (past 3 per list)"] == f"at least {summary.state_items_dropped}"
+    text = f"at least {summary.state_items_dropped} items are not recorded"
+    assert any(text in note for note in summary.logged_notes) and summary.unlogged_notes() == []
+    assert any(text in t for level, t, _g in bn.LOG if level == "warn")
+    assert len(load_state(view.query_metadata(adapter.STATE_KEY)).regions) == 3
+    summary = adapter.remove(view)  # the regions the state could not list are still found by their names
+    assert summary.regions == 6 and not own_regions(view)

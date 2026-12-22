@@ -15,7 +15,8 @@ from typing import Iterable, List, Tuple
 
 from .model import REGION_PREFIX
 
-__all__ = ["MAX_ITEMS", "MAX_STATE_TEXT", "STATE_VERSION", "State", "dump_state", "load_state", "merge_states"]
+__all__ = ["MAX_ITEMS", "MAX_STATE_TEXT", "STATE_VERSION", "State", "dump_state", "load_state", "merge_overflow",
+           "merge_states"]
 
 STATE_VERSION = 1
 MAX_ITEMS = 100_000
@@ -102,3 +103,10 @@ def merge_states(first: State, second: State) -> State:
     return State(join(first.regions, second.regions), join(first.sections, second.sections),
                  join(first.tags, second.tags), join(first.comments, second.comments),
                  join(first.types, second.types))
+
+
+def merge_overflow(first: State, second: State) -> int:
+    """How many items :func:`merge_states` leaves out (each of its lists keeps :data:`MAX_ITEMS`)."""
+    pairs = ((first.regions, second.regions), (first.sections, second.sections), (first.tags, second.tags),
+             (first.comments, second.comments), (first.types, second.types))
+    return sum(max(0, len(_unique(list(a) + list(b))) - MAX_ITEMS) for a, b in pairs)

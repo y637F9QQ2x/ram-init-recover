@@ -455,3 +455,47 @@ def test_a_tiny_unaligned_code_fragment_does_not_hide_an_a32_table():
         assert len(recovery.tables) == len(plain.tables) == 1
         assert len(recovery.applicable) == len(plain.applicable) == 3
         assert fwgen.ram_after(recovery, fw) == fw.ram()
+
+
+def _decoy_loads(count: int) -> tuple:
+    """``count`` Thumb literal loads (each followed by a NOP) of one pool slot, and that slot's address."""
+    slot = BASE + 4 * (count + 1)
+    data = b""
+    for i in range(count):
+        addr = BASE + 4 * i
+        data += h16(T16.ldr_lit(0, addr, slot)) + h16(0xBF00)
+    data += bytes(4) + w32(0x20000000) + w32(0x20000100) + bytes(64)
+    return MemoryImage([Region(BASE, data, executable=True)]), slot
+
+
+def test_references_past_the_per_target_cap_are_counted():
+    image, slot = _decoy_loads(insn.MAX_REFS_PER_TARGET + 16)
+    index = insn.ReferenceIndex(image, thumb=True, arm=False)
+    assert len(index.refs(slot)) == insn.MAX_REFS_PER_TARGET and index.dropped_at(slot) == 16
+    image, slot = _decoy_loads(8)
+    index = insn.ReferenceIndex(image, thumb=True, arm=False)
+    assert len(index.refs(slot)) == 8 and index.dropped_at(slot) == 0
+
+
+def test_an_anchor_with_unfollowed_references_is_reported():
+    image, slot = _decoy_loads(insn.MAX_REFS_PER_TARGET + 16)
+    ctx = recover._Context(image, None, True, AnalysisOptions(), None, None)
+    assert not ctx.walked_by_code(slot, True)
+    unfollowed = insn.MAX_REFS_PER_TARGET - recover.MAX_REFERENCES + 16
+    assert ctx.capped == {slot: unfollowed}
+    warnings = recover._recovery(ctx, [], []).warnings
+    assert any(f"anchor pair at {slot:#x} has at least {unfollowed} more PC-relative references" in w
+               for w in warnings)
+    image, slot = _decoy_loads(4)  # every reference is followed: nothing to report
+    ctx = recover._Context(image, None, True, AnalysisOptions(), None, None)
+    assert not ctx.walked_by_code(slot, True) and ctx.capped == {}
+    assert recover._recovery(ctx, [], []).warnings == ()
+
+
+def test_the_unfollowed_anchor_list_is_capped():
+    image, _slot = _decoy_loads(1)
+    ctx = recover._Context(image, None, True, AnalysisOptions(), None, None)
+    ctx.capped = {0x1000 + 8 * i: 3 for i in range(recover.MAX_LISTED_CAPPED + 5)}
+    warnings = recover._recovery(ctx, [], []).warnings
+    assert sum("PC-relative references than the" in w for w in warnings) == recover.MAX_LISTED_CAPPED
+    assert "at least 5 more anchor pairs with unfollowed references are not listed" in warnings

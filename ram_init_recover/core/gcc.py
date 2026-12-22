@@ -28,8 +28,8 @@ from .insn import literal_loads
 from .model import (COPY, FAILED, GNU, INVALID, MAX_REGION_LIMIT, OK, PATTERN, SYMBOL, ZERO, Budget, InitEntry,
                     InitTable)
 
-__all__ = ["ASF_SYMBOLS", "CMSIS_SYMBOLS", "CORTEX_M_RT_SYMBOLS", "FAMILIES", "MAX_STACK_SPAN", "ST_SYMBOLS",
-           "from_symbols", "match_startup"]
+__all__ = ["ASF_SYMBOLS", "CMSIS_SYMBOLS", "CORTEX_M_RT_SYMBOLS", "FAMILIES", "FLIP_SLACK", "MAX_STACK_SPAN",
+           "ST_SYMBOLS", "from_symbols", "match_startup"]
 
 ST_SYMBOLS = ("_sidata", "_sdata", "_edata", "_sbss", "_ebss")
 CMSIS_SYMBOLS = ("__etext", "__data_start__", "__data_end__", "__bss_start__", "__bss_end__")
@@ -39,6 +39,8 @@ FAMILIES = (("ST", ST_SYMBOLS), ("CMSIS", CMSIS_SYMBOLS), ("cortex-m-rt", CORTEX
             ("ASF", ASF_SYMBOLS))
 #: How far below the initial stack pointer the data of a Cortex-M image may start.
 MAX_STACK_SPAN = 64 << 20
+#: How far above the initial stack pointer ``.data`` may start in a flipped layout (alignment of the stack top).
+FLIP_SLACK = 8
 
 Triple = Tuple[int, int, int]
 Pair = Tuple[int, int]
@@ -119,6 +121,17 @@ def _stack_ok(start: int, end: int, sp: Optional[int]) -> bool:
     return sp is None or (end <= sp and sp - start <= MAX_STACK_SPAN)
 
 
+def _flipped(start: int, sp: Optional[int]) -> bool:
+    """``.data`` starts at the initial stack pointer (within its alignment): the stack lies below the static data,
+    as the Knurling ``flip-link`` linker wrapper places it."""
+    return sp is not None and 0 <= start - sp <= FLIP_SLACK
+
+
+def _above_ok(start: int, end: int, sp: Optional[int]) -> bool:
+    """A range of a flipped layout: at or above the initial stack pointer, within :data:`MAX_STACK_SPAN` of it."""
+    return sp is None or (sp <= start and end - sp <= MAX_STACK_SPAN)
+
+
 def _ram_range(image: MemoryImage, start: int, end: int) -> bool:
     """``[start, end)`` is a plausible RAM range outside the file."""
     if start % 4 or end < start or end - start > MAX_REGION_LIMIT:
@@ -138,7 +151,7 @@ def _triple(image: MemoryImage, values: Sequence[int], sp: Optional[int], empty:
     if len(rest) != 2:
         return None
     start, end = rest
-    if src % 4 or not _ram_range(image, start, end) or not _stack_ok(start, end, sp):
+    if src % 4 or not _ram_range(image, start, end) or not (_stack_ok(start, end, sp) or _flipped(start, sp)):
         return None
     if start == end:
         return (src, start, end) if empty else None
@@ -147,13 +160,19 @@ def _triple(image: MemoryImage, values: Sequence[int], sp: Optional[int], empty:
     return src, start, end
 
 
-def _pair(image: MemoryImage, values: Sequence[int], sp: Optional[int]) -> Optional[Pair]:
+def _pair(image: MemoryImage, values: Sequence[int], sp: Optional[int], flipped: bool = False) -> Optional[Pair]:
+    """A zero range; ``flipped``: of a layout whose ``.data`` starts at the stack pointer, so it lies above it."""
     if len(values) < 2:
         return None
     start, end = values[0], values[1]
-    if not _ram_range(image, start, end) or not _stack_ok(start, end, sp):
+    if not _ram_range(image, start, end) or not (_above_ok(start, end, sp) if flipped else _stack_ok(start, end, sp)):
         return None
     return start, end
+
+
+def _is_flipped(triple: Triple, sp: Optional[int]) -> bool:
+    """The copy ``triple`` fits the stack pointer only as a flipped layout."""
+    return not _stack_ok(triple[1], triple[2], sp)
 
 
 def _overlap(a: Pair, b: Pair) -> bool:
@@ -170,23 +189,16 @@ def _empty_copy(image: MemoryImage, values: Sequence[int], at: int, sp: Optional
     if triple is None or triple[1] != triple[2]:
         return None
     zero = _pair(image, values[at + 3:at + 5], sp)
+    if zero is None and _flipped(triple[1], sp):  # an empty .data at the stack pointer of a flipped layout
+        zero = _pair(image, values[at + 3:at + 5], sp, True)
     if zero is None or zero[0] >= zero[1] or zero[0] < triple[1]:
         return None
     return at, triple, zero, at + 3
 
 
-def match_startup(image: MemoryImage, entry: int, thumb: bool, sp_hint: Optional[int], budget: Budget, *,
-                  max_region: int) -> Tuple[Optional[InitTable], List[str]]:
-    """The copy and zero ranges the startup routine at ``entry`` loads, or ``None`` with the reasons.
-
-    ``sp_hint`` (the initial stack pointer of a Cortex-M vector table) also
-    requires the first copy and its zero range to end at or below it and
-    start at most :data:`MAX_STACK_SPAN` below it; copies found after them
-    (``.data`` of CCM, ITCM or another RAM bank) may lie anywhere outside the
-    file.  The tables carry no bytes yet: :func:`~.lz.load_payloads` reads
-    them.
-    """
-    loads = literal_loads(image, entry, thumb, budget=budget)
+def _pick(image: MemoryImage, loads: Sequence[Tuple[int, int, int, int]], entry: int,
+          sp_hint: Optional[int]) -> Tuple[List[Pick], List[str]]:
+    """The copy loops the literal loads hold, in order, or nothing with the reason they are ambiguous."""
     values = [load[3] for load in loads]
     chosen: List[Pick] = []
     sp = sp_hint
@@ -198,7 +210,8 @@ def match_startup(image: MemoryImage, entry: int, thumb: bool, sp_hint: Optional
                 break
             triple = _triple(image, values[at:at + 3], sp)
             if triple is not None:
-                cluster.append((at, triple, _pair(image, values[at + 3:at + 5], sp), at + 3))
+                cluster.append((at, triple, _pair(image, values[at + 3:at + 5], sp, _is_flipped(triple, sp)),
+                                at + 3))
             elif not cluster:
                 empty = _empty_copy(image, values, at, sp)
                 if empty is not None:
@@ -212,17 +225,45 @@ def match_startup(image: MemoryImage, entry: int, thumb: bool, sp_hint: Optional
             pick = with_zero[0]
         else:
             near = loads[cluster[0][0]][0]
-            return None, [f"the startup code at {entry:#x} loads RAM addresses that fit more than one copy loop "
-                          f"(near {near:#x}); nothing is applied from it"]
+            return [], [f"the startup code at {entry:#x} loads RAM addresses that fit more than one copy loop "
+                        f"(near {near:#x}); nothing is applied from it"]
         at = pick[0]
         if pick[2] is None and at - 2 >= index:
-            before = _pair(image, values[at - 2:at], sp)
+            before = _pair(image, values[at - 2:at], sp, _is_flipped(pick[1], sp))
             if before is not None and before[0] < before[1]:
                 pick = (at, pick[1], before, at - 2)
         chosen.append(pick)
         index = at + (5 if pick[2] is not None and pick[3] > at else 3)
         sp = None
+    return chosen, []
+
+
+def match_startup(image: MemoryImage, entry: int, thumb: bool, sp_hint: Optional[int], budget: Budget, *,
+                  max_region: int) -> Tuple[Optional[InitTable], List[str]]:
+    """The copy and zero ranges the startup routine at ``entry`` loads, or ``None`` with the reasons.
+
+    ``sp_hint`` (the initial stack pointer of a Cortex-M vector table) also
+    requires the first copy and its zero range to end at or below it and
+    start at most :data:`MAX_STACK_SPAN` below it, or (a flipped layout, the
+    stack below the static data) the copy to start at the stack pointer
+    (within :data:`FLIP_SLACK` bytes) and its zero range to lie above it;
+    copies found after them (``.data`` of CCM, ITCM or another RAM bank) may
+    lie anywhere outside the file.  Loads that hold a copy loop only when the
+    stack pointer is ignored are reported, not used.  The tables carry no
+    bytes yet: :func:`~.lz.load_payloads` reads them.
+    """
+    loads = literal_loads(image, entry, thumb, budget=budget)
+    chosen, notes = _pick(image, loads, entry, sp_hint)
+    if notes:
+        return None, notes
     if not chosen:
+        if sp_hint is not None:
+            ignored, _notes = _pick(image, loads, entry, None)
+            if ignored:
+                start, end = ignored[0][1][1], ignored[0][1][2]
+                return None, [f"the startup code at {entry:#x} copies to RAM at {start:#x} to {end:#x}, which does "
+                              f"not fit the initial stack pointer {sp_hint:#x} (below it, or starting at it); nothing "
+                              "is applied from it"]
         return None, []
     ranges: List[Pair] = []
     for _at, (_src, start, end), zero, _zero_at in chosen:
@@ -243,4 +284,3 @@ def match_startup(image: MemoryImage, entry: int, thumb: bool, sp_hint: Optional
             entries.append(_zero_entry(image, entry, len(entries), loads[zero_at][0], zero[0], zero[1], PATTERN,
                                        max_region))
     return InitTable(GNU, entry, entry, f"startup code at {entry:#x}", tuple(entries), anchor_kind=PATTERN), []
-

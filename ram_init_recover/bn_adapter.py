@@ -28,7 +28,7 @@ from .core.image import MemoryImage, Region
 from .core.model import REGION_PREFIX, Recovery, RegionPlan
 from .core.recover import SYMBOL_NAMES, Annotation, annotations
 from .core.report import COMMENT_PREFIX, entry_comment_text, merge_comment, strip_comment
-from .core.state import State, dump_state, load_state, merge_states
+from .core.state import MAX_ITEMS, State, dump_state, load_state, merge_overflow, merge_states
 
 __all__ = [
     "ApplyOptions", "ApplySummary", "LOGGER_NAME", "RemoveSummary", "STATE_KEY", "TAG_TYPE", "ViewInputs", "apply",
@@ -363,6 +363,15 @@ class ApplySummary:
     cancelled: bool = False
     reverted: bool = False
     notes: List[str] = field(default_factory=list)
+    #: Notes already logged at warn level and counted in a row of their own (the others become "Note" rows).
+    logged_notes: List[str] = field(default_factory=list)
+    #: Items the view's state could not record (each list keeps :data:`~.core.state.MAX_ITEMS`).
+    state_items_dropped: int = 0
+
+    def unlogged_notes(self) -> List[str]:
+        """The notes that still need to be logged and reported, each once."""
+        logged = set(self.logged_notes)
+        return [note for note in dict.fromkeys(self.notes) if note not in logged]
 
     def rows(self) -> List[Tuple[str, str]]:
         rows = [("Memory regions created", self.regions), ("Earlier regions replaced", self.regions_removed),
@@ -374,6 +383,10 @@ class ApplySummary:
         if self.comments_skipped:
             rows.append((f"Entries not commented (past the first {MAX_ENTRY_COMMENTS})",
                          f"at least {self.comments_skipped}"))
+        if self.state_items_dropped:
+            rows.append((f"Items the view's state does not record (past {MAX_ITEMS} per list)",
+                         f"at least {self.state_items_dropped}"))
+        rows.extend(("Note", note) for note in self.unlogged_notes())
         return [(label, str(value)) for label, value in rows]
 
 
@@ -719,6 +732,7 @@ def apply(bv, plans: Sequence[RegionPlan], recovery: Recovery, options: ApplyOpt
                             f"{summary.comments_skipped} more entries get no comment")
                     log("warn", text)
                     summary.notes.append(text)
+                    summary.logged_notes.append(text)
                 for count, entry in enumerate(recovery.entries[:MAX_ENTRY_COMMENTS]):
                     if count and not count % POLL_EDITS:
                         _check_cancel(cancelled)
@@ -735,6 +749,15 @@ def apply(bv, plans: Sequence[RegionPlan], recovery: Recovery, options: ApplyOpt
                 raise
             state = State(tuple(regions), tuple(sections), tuple(tags), tuple(comments), tuple(sorted(types)))
             final = merge_states(kept, state)
+            dropped = merge_overflow(kept, state)
+            if dropped:
+                summary.state_items_dropped = dropped
+                text = (f"the view's state keeps at most {MAX_ITEMS} items per list; at least {dropped} items are "
+                        "not recorded (Remove Recovered RAM still finds the plugin's regions, sections, tags and "
+                        "comments by their names)")
+                log("warn", text)
+                summary.notes.append(text)
+                summary.logged_notes.append(text)
             try:
                 bv.store_metadata(STATE_KEY, dump_state(final))
             except Exception as exc:

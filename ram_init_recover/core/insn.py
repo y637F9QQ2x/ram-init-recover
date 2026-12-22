@@ -35,7 +35,8 @@ from .image import ADDRESS_LIMIT, MemoryImage
 from .model import MASK32, Budget
 
 __all__ = [
-    "FEATURES", "FEATURE_INSNS", "Insn", "LiteralLoad", "AdrRef", "REF_REACH", "REF_WINDOW", "Reference",
+    "FEATURES", "FEATURE_INSNS", "Insn", "LiteralLoad", "AdrRef", "MAX_REFS_PER_TARGET", "REF_REACH", "REF_WINDOW",
+    "Reference",
     "ReferenceIndex", "arm_expand_imm", "decode", "decode_a32", "decode_t16", "decode_t32", "dispatches",
     "features", "literal_loads", "routine_refs", "thumb_expand_imm",
 ]
@@ -49,6 +50,8 @@ FEATURE_INSNS = 40
 REF_WINDOW = 1 << 16
 #: How far a PC-relative literal load or ADR reaches (4095 bytes from the aligned PC, plus the PC offset).
 REF_REACH = 4096 + 8
+#: PC-relative references to one target the index keeps at most (the rest are counted, see ``dropped_at``).
+MAX_REFS_PER_TARGET = 64
 #: Condition codes MI and PL (a branch on the sign bit).
 _SIGN_CONDITIONS = (4, 5)
 
@@ -502,19 +505,28 @@ class ReferenceIndex:
         self.budget = budget
         self.done: Set[int] = set()
         self.targets: Dict[int, List[Reference]] = {}
+        #: References past :data:`MAX_REFS_PER_TARGET` that were not kept, by target.
+        self.dropped: Dict[int, int] = {}
 
     def refs(self, target: int) -> List[Reference]:
-        """The references whose target is ``target``."""
+        """The references whose target is ``target``: at most :data:`MAX_REFS_PER_TARGET` (see :meth:`dropped_at`)."""
         lo = max(0, target - REF_REACH)
         hi = min(ADDRESS_LIMIT, target + REF_REACH)
         for window in range(lo // REF_WINDOW, (hi - 1) // REF_WINDOW + 1):
             self._index(window)
         return list(self.targets.get(target, ()))
 
+    def dropped_at(self, target: int) -> int:
+        """How many references to ``target`` were found past the cap and not kept (call after :meth:`refs`)."""
+        return self.dropped.get(target & MASK32, 0)
+
     def _add(self, target: int, ref: Reference) -> None:
-        bucket = self.targets.setdefault(target & MASK32, [])
-        if len(bucket) < 64:
+        key = target & MASK32
+        bucket = self.targets.setdefault(key, [])
+        if len(bucket) < MAX_REFS_PER_TARGET:
             bucket.append(ref)
+        else:
+            self.dropped[key] = self.dropped.get(key, 0) + 1
 
     def _index(self, window: int) -> None:
         if window in self.done:

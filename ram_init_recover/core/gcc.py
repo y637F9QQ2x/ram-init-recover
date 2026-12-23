@@ -20,7 +20,7 @@ not applied.
 from __future__ import annotations
 
 import dataclasses
-from typing import List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Collection, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .armlink import destination_status
 from .image import MemoryImage
@@ -181,6 +181,17 @@ def _overlap(a: Pair, b: Pair) -> bool:
 
 #: ``(index of the first copy load, (source, start, end), zero range or None, index of the zero range's first load)``.
 Pick = Tuple[int, Triple, Optional[Pair], int]
+#: What an entry writes: its kind, source (-1 for none), destination and size.
+RangeKey = Tuple[str, int, int, int]
+
+
+def _named(picks: Sequence[Pick], known: Collection[RangeKey]) -> bool:
+    """Every copy and zero range of ``picks`` is one of the ``known`` ranges."""
+    for _at, (src, start, end), zero, _zero_at in picks:
+        if (COPY, src, start, end - start) not in known or \
+                (zero is not None and (ZERO, -1, zero[0], zero[1] - zero[0]) not in known):
+            return False
+    return True
 
 
 def _empty_copy(image: MemoryImage, values: Sequence[int], at: int, sp: Optional[int]) -> Optional[Pick]:
@@ -239,7 +250,7 @@ def _pick(image: MemoryImage, loads: Sequence[Tuple[int, int, int, int]], entry:
 
 
 def match_startup(image: MemoryImage, entry: int, thumb: bool, sp_hint: Optional[int], budget: Budget, *,
-                  max_region: int) -> Tuple[Optional[InitTable], List[str]]:
+                  max_region: int, known: Collection[RangeKey] = frozenset()) -> Tuple[Optional[InitTable], List[str]]:
     """The copy and zero ranges the startup routine at ``entry`` loads, or ``None`` with the reasons.
 
     ``sp_hint`` (the initial stack pointer of a Cortex-M vector table) also
@@ -249,8 +260,10 @@ def match_startup(image: MemoryImage, entry: int, thumb: bool, sp_hint: Optional
     (within :data:`FLIP_SLACK` bytes) and its zero range to lie above it;
     copies found after them (``.data`` of CCM, ITCM or another RAM bank) may
     lie anywhere outside the file.  Loads that hold a copy loop only when the
-    stack pointer is ignored are reported, not used.  The tables carry no
-    bytes yet: :func:`~.lz.load_payloads` reads them.
+    stack pointer is ignored are reported, not used, unless ``known`` (the
+    ``(kind, source or -1, destination, size)`` of ranges the linker symbols
+    name) holds every range of that loop.  The tables carry no bytes yet:
+    :func:`~.lz.load_payloads` reads them.
     """
     loads = literal_loads(image, entry, thumb, budget=budget)
     chosen, notes = _pick(image, loads, entry, sp_hint)
@@ -259,7 +272,7 @@ def match_startup(image: MemoryImage, entry: int, thumb: bool, sp_hint: Optional
     if not chosen:
         if sp_hint is not None:
             ignored, _notes = _pick(image, loads, entry, None)
-            if ignored:
+            if ignored and not _named(ignored, known):
                 start, end = ignored[0][1][1], ignored[0][1][2]
                 return None, [f"the startup code at {entry:#x} copies to RAM at {start:#x} to {end:#x}, which does "
                               f"not fit the initial stack pointer {sp_hint:#x} (below it, or starting at it); nothing "

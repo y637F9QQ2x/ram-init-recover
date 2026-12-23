@@ -257,3 +257,27 @@ def test_a_copy_that_fits_only_without_the_stack_pointer_is_reported(values):
     assert table is None and len(warnings) == 1
     assert f"does not fit the initial stack pointer {sp:#x}" in warnings[0] and "nothing is applied" in warnings[0]
     assert gcc.match_startup(image, labels["start"], True, None, Budget(), max_region=MAX)[0] is not None
+
+
+def test_a_copy_that_fits_only_without_the_stack_pointer_is_quiet_when_the_symbols_name_it():
+    sp = RAM + 0x1000
+    image, labels = _routine([RAM + 0x1100, RAM + 0x1140, "init", RAM + 0x1140, RAM + 0x1200])
+    init = labels["init"]
+    named = {(COPY, init, RAM + 0x1100, 0x40), (ZERO, -1, RAM + 0x1140, 0xC0)}
+    assert gcc.match_startup(image, labels["start"], True, sp, Budget(), max_region=MAX, known=named) == (None, [])
+    table, warnings = gcc.match_startup(image, labels["start"], True, sp, Budget(), max_region=MAX,
+                                        known={(COPY, init, RAM + 0x1100, 0x40)})  # the zero range is not named
+    assert table is None and "does not fit the initial stack pointer" in warnings[0]
+    # end to end: the symbols name exactly what the startup code writes, so nothing is reported
+    symbols = {"_sidata": [init], "_sdata": [RAM + 0x1100], "_edata": [RAM + 0x1140], "_sbss": [RAM + 0x1140],
+               "_ebss": [RAM + 0x1200]}
+    ctx = recover._Context(image, None, True, AnalysisOptions(), None, None)
+    ctx.vector = (sp, labels["start"] | 1)
+    warnings = []
+    tables = recover._gnu_tables(ctx, symbols, [labels["start"] | 1], [], warnings)
+    assert warnings == [] and [(e.kind, e.dst, e.status) for t in tables for e in t.entries] == [
+        (COPY, RAM + 0x1100, OK), (ZERO, RAM + 0x1140, OK)]
+    del symbols["_sbss"], symbols["_ebss"]  # the zero range the code clears is named by nothing: reported
+    warnings = []
+    recover._gnu_tables(ctx, symbols, [labels["start"] | 1], [], warnings)
+    assert any("does not fit the initial stack pointer" in w for w in warnings)

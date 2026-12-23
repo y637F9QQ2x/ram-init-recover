@@ -10,7 +10,7 @@ from ram_init_recover.core import recover, sectab
 from ram_init_recover.core.errors import LimitError
 from ram_init_recover.core.image import MemoryImage, Region
 from ram_init_recover.core.lz import load_payloads
-from ram_init_recover.core.model import COPY, GNU, PATTERN, SYMBOL, ZERO, AnalysisOptions, Budget
+from ram_init_recover.core.model import COPY, GNU, OK, PATTERN, SYMBOL, ZERO, AnalysisOptions, Budget
 
 BASE = 0x08000000
 RAM = 0x20000000
@@ -179,3 +179,84 @@ def test_the_entry_budget_bounds_the_work():
     fw = fwgen.section_table_firmware()
     with pytest.raises(LimitError):
         sectab.match_startup(fw.image(), fw.labels["Reset_Handler"], True, Budget(entries=1), max_region=MAX)
+
+
+def _two_routines(gnu_values, section_values, words):
+    """Routine ``gnu`` loads ``gnu_values``, routine ``sect`` loads ``section_values`` (as in :func:`_routine`); then
+    the table ``words`` and 256 bytes of payload.  Returns the image and the labels."""
+    asm = Asm()
+    for name, values in (("gnu", gnu_values), ("sect", section_values)):
+        asm.label(name)
+        for index, value in enumerate(values):
+            thumb_ldr(asm, index % 8, value)
+        asm.t16(T16.BX_LR)
+        asm.pool()
+    asm.label("data")
+    asm.raw(lambda L: b"".join(w32(L["payload"] if w == "payload" else w) for w in words), 4 * len(words))
+    asm.label("payload")
+    asm.raw(bytes(range(1, 256)) + b"\x01")
+    data, labels = asm.assemble(BASE)
+    return MemoryImage([Region(BASE, data, executable=True)]), labels
+
+
+def _analyze_routines(image, labels):
+    return recover.analyze(image, symbols={}, name_at=None, entries=[labels["gnu"] | 1, labels["sect"] | 1],
+                           default_thumb=True, options=AnalysisOptions())
+
+
+def test_rejected_section_candidates_do_not_spend_the_budget_of_the_copy_loops(monkeypatch):
+    gnu = ["payload", RAM, RAM + 0x10, RAM + 0x10, RAM + 0x20]
+    rejected = ["payload", 0x40000000, 0x10, RAM + 0x200, 0x10]  # a peripheral destination: not a section table
+    image, labels = _two_routines(gnu, BOUNDS, rejected)
+    small = Budget.fresh
+
+    def tiny(self, instructions=1 << 20):
+        later = small(self, instructions)
+        later.entries = 1  # the rejected candidate spends it
+        return later
+
+    monkeypatch.setattr(Budget, "fresh", tiny)
+    recovery = _analyze_routines(image, labels)
+    assert [(e.kind, e.dst, e.status) for e in recovery.entries] == [(COPY, RAM, OK), (ZERO, RAM + 0x10, OK)]
+    assert [e.dst for e in recovery.applicable] == [RAM, RAM + 0x10]
+    assert "entries work budget ran out" in recovery.budget_note
+
+
+def test_a_rejected_candidate_is_charged_for_its_first_records_only():
+    words = ["payload", 0x40000000, 0x10] + [0] * (3 * 9) + [RAM + 0x200, 0x10]  # 10 copy records, rejected
+    image = _routine([_at(0), _at(120), _at(120), _at(128)], words)
+    budget = Budget()
+    assert sectab.match_startup(image, BASE, True, budget, max_region=MAX) == (None, [])
+    assert Budget().entries - budget.entries == 2
+
+
+def test_section_tables_from_code_that_disagree_with_a_copy_loop_are_not_applied():
+    gnu = ["payload", RAM, RAM + 0x40, RAM + 0x40, RAM + 0x80]
+    overlapping = ["payload", RAM + 0x30, 0x10, RAM + 0x50, 0x10]  # byte sizes: RAM + 0x30 and RAM + 0x50
+    image, labels = _two_routines(gnu, BOUNDS, overlapping)
+    assert sectab.match_startup(image, labels["sect"], True, Budget(), max_region=MAX)[0] is not None
+    recovery = _analyze_routines(image, labels)
+    assert not recovery.entries
+    assert "startup routines disagree about the RAM they initialize; nothing is applied from them" in \
+        recovery.warnings
+    # tables of two routines that write separate RAM are both applied
+    image, labels = _two_routines(gnu, BOUNDS, ["payload", RAM + 0x100, 0x10, RAM + 0x120, 0x10])
+    recovery = _analyze_routines(image, labels)
+    assert sorted(e.dst for e in recovery.applicable) == [RAM, RAM + 0x40, RAM + 0x100, RAM + 0x120]
+    assert not any("disagree" in w for w in recovery.warnings)
+
+
+@pytest.mark.parametrize("copies, zeros", [(sectab.MAX_RECORDS + 1, 1), (1, sectab.MAX_RECORDS + 1)],
+                         ids=["copy", "zero"])
+def test_tables_past_the_record_cap_from_code_are_reported(copies, zeros):
+    words = ["payload", RAM, 0x10] + [0] * (3 * (copies - 1)) + [RAM + 0x20, 0x10] + [0] * (2 * (zeros - 1))
+    copy_end = 12 * copies
+    image = _routine([_at(0), _at(copy_end), _at(copy_end), _at(copy_end + 8 * zeros)], words)
+    table, warnings = sectab.match_startup(image, BASE, True, Budget(), max_region=MAX)
+    assert table is None and len(warnings) == 1
+    assert f"with more than {sectab.MAX_RECORDS} records in a table" in warnings[0] and "not read" in warnings[0]
+    # the same tables within the cap are read
+    words = ["payload", RAM, 0x10] + [0] * 3 + [RAM + 0x20, 0x10] + [0] * 2
+    image = _routine([_at(0), _at(24), _at(24), _at(40)], words)
+    table, warnings = sectab.match_startup(image, BASE, True, Budget(), max_region=MAX)
+    assert table is not None and not warnings

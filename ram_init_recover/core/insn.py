@@ -505,8 +505,8 @@ class ReferenceIndex:
         self.budget = budget
         self.done: Set[int] = set()
         self.targets: Dict[int, List[Reference]] = {}
-        #: References past :data:`MAX_REFS_PER_TARGET` that were not kept, by target.
-        self.dropped: Dict[int, int] = {}
+        #: References past :data:`MAX_REFS_PER_TARGET` that were not kept, by target and kind (``load`` or ``adr``).
+        self.dropped: Dict[Tuple[int, str], int] = {}
 
     def refs(self, target: int) -> List[Reference]:
         """The references whose target is ``target``: at most :data:`MAX_REFS_PER_TARGET` (see :meth:`dropped_at`)."""
@@ -516,9 +516,11 @@ class ReferenceIndex:
             self._index(window)
         return list(self.targets.get(target, ()))
 
-    def dropped_at(self, target: int) -> int:
-        """How many references to ``target`` were found past the cap and not kept (call after :meth:`refs`)."""
-        return self.dropped.get(target & MASK32, 0)
+    def dropped_at(self, target: int, kind: Optional[str] = None) -> int:
+        """How many references to ``target`` (of ``kind`` only, when given) were found past the cap and not kept
+        (call after :meth:`refs`)."""
+        key = target & MASK32
+        return sum(self.dropped.get((key, k), 0) for k in ((kind,) if kind is not None else ("load", "adr")))
 
     def _add(self, target: int, ref: Reference) -> None:
         key = target & MASK32
@@ -526,7 +528,7 @@ class ReferenceIndex:
         if len(bucket) < MAX_REFS_PER_TARGET:
             bucket.append(ref)
         else:
-            self.dropped[key] = self.dropped.get(key, 0) + 1
+            self.dropped[(key, ref[2])] = self.dropped.get((key, ref[2]), 0) + 1
 
     def _index(self, window: int) -> None:
         if window in self.done:

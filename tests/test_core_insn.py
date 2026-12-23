@@ -492,6 +492,23 @@ def test_an_anchor_with_unfollowed_references_is_reported():
     assert recover._recovery(ctx, [], []).warnings == ()
 
 
+def test_dropped_adr_references_to_the_limit_word_are_not_unfollowed_loads():
+    count = insn.MAX_REFS_PER_TARGET + 16
+    slot = BASE + 4 * (count + 2)
+    data = h16(T16.ldr_lit(0, BASE, slot)) + h16(0xBF00)  # one load of the anchor pair
+    for i in range(count):  # ADRs of the limit word: never followed, so never "unfollowed"
+        data += h16(T16.adr(1, BASE + 4 * (i + 1), slot + 4)) + h16(0xBF00)
+    data += bytes(4) + w32(0x20000000) + w32(0x20000100) + bytes(64)
+    image = MemoryImage([Region(BASE, data, executable=True)])
+    index = insn.ReferenceIndex(image, thumb=True, arm=False)
+    index.refs(slot + 4)
+    assert index.dropped_at(slot + 4) == 16 and index.dropped_at(slot + 4, "adr") == 16
+    assert index.dropped_at(slot + 4, "load") == 0
+    ctx = recover._Context(image, None, True, AnalysisOptions(), None, None)
+    assert not ctx.walked_by_code(slot, True) and ctx.capped == {}
+    assert recover._recovery(ctx, [], []).warnings == ()
+
+
 def test_the_unfollowed_anchor_list_is_capped():
     image, _slot = _decoy_loads(1)
     ctx = recover._Context(image, None, True, AnalysisOptions(), None, None)

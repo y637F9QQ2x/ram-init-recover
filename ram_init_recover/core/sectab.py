@@ -65,12 +65,16 @@ def _unit_name(unit: int) -> str:
     return "word counts" if unit == WORDS else "byte sizes"
 
 
-def _bounds(image: MemoryImage, start: int, end: int, width: int) -> bool:
-    """``[start, end)`` can hold whole ``width``-byte records, at most :data:`MAX_RECORDS`, in the file."""
-    if start < 0 or end > ADDRESS_LIMIT or start % 4 or end < start or (end - start) % width or \
-            (end - start) // width > MAX_RECORDS:
+def _whole(image: MemoryImage, start: int, end: int, width: int) -> bool:
+    """``[start, end)`` holds whole ``width``-byte records in the file (any number of them)."""
+    if start < 0 or end > ADDRESS_LIMIT or start % 4 or end < start or (end - start) % width:
         return False
     return end == start or image.is_backed(start, end - start)
+
+
+def _bounds(image: MemoryImage, start: int, end: int, width: int) -> bool:
+    """``[start, end)`` can hold whole ``width``-byte records, at most :data:`MAX_RECORDS`, in the file."""
+    return _whole(image, start, end, width) and (end - start) // width <= MAX_RECORDS
 
 
 def _read(image: MemoryImage, copy: Range, zero: Range,
@@ -89,24 +93,28 @@ def _ram(image: MemoryImage, dst: int, size: int) -> bool:
     return not any(lo < dst + max(size, 1) and dst < hi for lo, hi in _NOT_RAM)
 
 
+def _record_ok(image: MemoryImage, src: Optional[int], dst: int, count: int, unit: int, strict: bool) -> bool:
+    """One copy record (``src`` set) or zero record (``src`` ``None``) fits the reading ``unit`` on its own."""
+    size = count * unit
+    if (unit == BYTES and count % 4) or (src is not None and src % 4) or dst % 4 or size > MAX_REGION_LIMIT or \
+            dst + size > ADDRESS_LIMIT:
+        return False
+    if size and src is not None and not image.is_backed(src, size):
+        return False
+    return not (size and strict and not _ram(image, dst, size))
+
+
 def _fits(image: MemoryImage, copies: Sequence[Copy], zeros: Sequence[Zero], unit: int, strict: bool) -> bool:
     """Every record fits the reading ``unit``; ``strict`` (no symbols): every destination is RAM outside the file."""
     ranges: List[Range] = []
     for _at, src, dst, count in copies:
-        size = count * unit
-        if (unit == BYTES and count % 4) or src % 4 or dst % 4 or size > MAX_REGION_LIMIT or \
-                dst + size > ADDRESS_LIMIT:
+        if not _record_ok(image, src, dst, count, unit, strict):
             return False
-        if size and (not image.is_backed(src, size) or (strict and not _ram(image, dst, size))):
-            return False
-        ranges.append((dst, dst + size))
+        ranges.append((dst, dst + count * unit))
     for _at, dst, count in zeros:
-        size = count * unit
-        if (unit == BYTES and count % 4) or dst % 4 or size > MAX_REGION_LIMIT or dst + size > ADDRESS_LIMIT:
+        if not _record_ok(image, None, dst, count, unit, strict):
             return False
-        if size and strict and not _ram(image, dst, size):
-            return False
-        ranges.append((dst, dst + size))
+        ranges.append((dst, dst + count * unit))
     live = sorted(r for r in ranges if r[1] > r[0])
     return bool(live) and all(first[1] <= second[0] for first, second in zip(live, live[1:]))
 
@@ -205,20 +213,42 @@ def _zero_bounds(values: Sequence[int], at: int) -> List[Range]:
     return list(dict.fromkeys(out))
 
 
+def _first_fits(image: MemoryImage, copy: Range, zero: Range, budget: Budget) -> bool:
+    """The first copy record and the first zero record fit one reading (strict): a table that fits needs both."""
+    budget.take("entries", 2, copy[0])
+    src, dst, count = image.u32(copy[0]), image.u32(copy[0] + 4), image.u32(copy[0] + 8)
+    zero_dst, zero_count = image.u32(zero[0]), image.u32(zero[0] + 4)
+    return any(_record_ok(image, src, dst, count, unit, True) and
+               _record_ok(image, None, zero_dst, zero_count, unit, True) for unit in (WORDS, BYTES))
+
+
 def match_startup(image: MemoryImage, entry: int, thumb: bool, budget: Budget, *, max_region: int,
                   known: Iterable[Range] = ()) -> Tuple[Optional[InitTable], List[str]]:
-    """The section tables whose bounds the startup routine at ``entry`` loads, or ``None`` with the reasons."""
+    """The section tables whose bounds the startup routine at ``entry`` loads, or ``None`` with the reasons.
+
+    The first copy and zero record of a candidate are read (and charged)
+    before the rest, so a candidate they already rule out costs two entries.
+    A candidate whose first records fit but whose tables hold more than
+    :data:`MAX_RECORDS` records is not read; the first one is reported.
+    """
     loads = literal_loads(image, entry, thumb, budget=budget)
     values = [load[3] for load in loads]
     known_ranges = set(known)
+    notes: List[str] = []
     for at in range(len(values) - 1):
         copy = (values[at], values[at + 1])
-        if copy[0] == copy[1] or not _bounds(image, copy[0], copy[1], COPY_RECORD):
+        if copy[0] == copy[1] or not _whole(image, copy[0], copy[1], COPY_RECORD):
             continue
         found: List[Tuple[Range, List[Copy], List[Zero], Optional[int], str]] = []
         for zero in _zero_bounds(values, at):
-            if zero[0] == zero[1] or not _bounds(image, zero[0], zero[1], ZERO_RECORD) or \
-                    (zero[0] < copy[1] and copy[0] < zero[1]):
+            if zero[0] == zero[1] or not _whole(image, zero[0], zero[1], ZERO_RECORD) or \
+                    (zero[0] < copy[1] and copy[0] < zero[1]) or not _first_fits(image, copy, zero, budget):
+                continue
+            if not _bounds(image, copy[0], copy[1], COPY_RECORD) or not _bounds(image, zero[0], zero[1], ZERO_RECORD):
+                if not notes:
+                    notes.append(f"the startup code at {entry:#x} loads the bounds of section tables at {copy[0]:#x} "
+                                 f"and {zero[0]:#x} with more than {MAX_RECORDS} records in a table (the most read); "
+                                 "they are not read")
                 continue
             copies, zeros = _read(image, copy, zero, budget)
             unit, problem = _unit(image, copies, zeros, True, known_ranges)
@@ -227,13 +257,14 @@ def match_startup(image: MemoryImage, entry: int, thumb: bool, budget: Budget, *
         if not found:
             continue
         if len(found) > 1:
-            return None, [f"the startup code at {entry:#x} loads the bounds of more than one zero table after the "
-                          f"copy table at {copy[0]:#x}; nothing is applied from them"]
+            return None, notes + [f"the startup code at {entry:#x} loads the bounds of more than one zero table "
+                                  f"after the copy table at {copy[0]:#x}; nothing is applied from them"]
         zero, copies, zeros, unit, _problem = found[0]
         if unit is None:
-            return None, [f"the section tables at {copy[0]:#x} and {zero[0]:#x} that the startup code at {entry:#x} "
-                          "loads decode both with word counts and with byte sizes; nothing is applied from them"]
+            return None, notes + [f"the section tables at {copy[0]:#x} and {zero[0]:#x} that the startup code at "
+                                  f"{entry:#x} loads decode both with word counts and with byte sizes; nothing is "
+                                  "applied from them"]
         anchor = (f"section tables at {copy[0]:#x} and {zero[0]:#x} loaded by the startup code at {entry:#x} "
                   f"({_unit_name(unit)})")
-        return _table(image, copies, zeros, unit, copy, zero, anchor, PATTERN, max_region), []
-    return None, []
+        return _table(image, copies, zeros, unit, copy, zero, anchor, PATTERN, max_region), notes
+    return None, notes

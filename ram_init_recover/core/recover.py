@@ -174,8 +174,9 @@ class _Context:
             found = any(dispatches(self.image, addr, thumb, through_entry=through_entry, budget=self.budget)
                         for addr, thumb, _kind in refs[:MAX_REFERENCES])
             self.walked[key] = found
+            # the same filter as ``refs``: every reference to ``at``, only the loads of ``at + 4``
             unfollowed = max(0, len(refs) - MAX_REFERENCES) + self.references.dropped_at(at) + \
-                self.references.dropped_at(at + 4)
+                self.references.dropped_at(at + 4, "load")
             if not found and unfollowed:
                 self.capped[at] = max(self.capped.get(at, 0), unfollowed)
         return found
@@ -253,6 +254,16 @@ def _range_key(entry: InitEntry) -> Tuple[str, int, int, int]:
 
 def _entry_key(table: InitTable) -> Tuple[Tuple[str, int, int, int], ...]:
     return tuple(sorted(_range_key(e) for e in table.entries))
+
+
+def _disagree(tables: Sequence[InitTable], named: Set[Tuple[str, int, int, int]]) -> bool:
+    """Two of ``tables`` write overlapping RAM, counting only the entries whose range is not in ``named``."""
+    unnamed = [[e for e in t.entries if e.size > 0 and _range_key(e) not in named] for t in tables]
+    for i, first in enumerate(unnamed):
+        ranges = _Ranges(first)
+        if any(ranges.hits(e.dst, e.end) for second in unnamed[i + 1:] for e in second):
+            return True
+    return False
 
 
 # --------------------------------------------------------------------------- the steps
@@ -417,9 +428,12 @@ def _gnu_tables(ctx: _Context, symbols: Symbols, entries: Sequence[int], others:
     symbol_tables = [load_payloads(t, ctx.image, budget, max_region=ctx.max_region, should_cancel=ctx.should_cancel)
                      for t in symbol_tables]
     known = {(e.dst, e.end) for t in symbol_tables for e in t.entries}
+    # Entry by entry: aliased symbol families can split one routine's ranges across two symbol tables.
+    symbol_keys = {_range_key(e) for t in symbol_tables for e in t.entries}
     sp = ctx.vector[0] if ctx.vector is not None else None
     matched: List[InitTable] = []
     sections: List[InitTable] = []
+    from_code = False
     keys: Set[Tuple[Tuple[str, int, int, int], ...]] = set()
     try:
         sections, notes = sectab.from_symbols(symbols, ctx.image, budget, max_region=ctx.max_region, known=known)
@@ -429,31 +443,39 @@ def _gnu_tables(ctx: _Context, symbols: Symbols, entries: Sequence[int], others:
             ctx.cancel_point()
             thumb = bool(ctx.thumb or routine & 1)
             table, notes = gcc.match_startup(ctx.image, routine & ~1 if thumb else routine, thumb, sp, budget,
-                                             max_region=ctx.max_region)
+                                             max_region=ctx.max_region, known=symbol_keys)
             warnings.extend(notes)
             if table is not None and _entry_key(table) not in keys:
                 keys.add(_entry_key(table))
                 matched.append(table)
         if not sections and not any(name in symbols and symbols[name] for name in sectab.SYMBOL_NAMES):
-            for routine in routines:
-                ctx.cancel_point()
-                thumb = bool(ctx.thumb or routine & 1)
-                table, notes = sectab.match_startup(ctx.image, routine & ~1 if thumb else routine, thumb, budget,
-                                                    max_region=ctx.max_region, known=known)
-                warnings.extend(notes)
-                if table is not None and _entry_key(table) not in keys:
-                    keys.add(_entry_key(table))
-                    sections.append(table)
+            from_code = True
+            # A budget of its own: candidates this scan rejects must not leave the copy loops above unread.
+            scan = budget.fresh()
+            ctx.budgets.append(scan)
+            try:
+                for routine in routines:
+                    ctx.cancel_point()
+                    thumb = bool(ctx.thumb or routine & 1)
+                    table, notes = sectab.match_startup(ctx.image, routine & ~1 if thumb else routine, thumb, scan,
+                                                        max_region=ctx.max_region, known=known)
+                    warnings.extend(notes)
+                    if table is not None and _entry_key(table) not in keys:
+                        keys.add(_entry_key(table))
+                        sections.append(table)
+            except LimitError:
+                if scan.spent is None:
+                    raise
     except LimitError as exc:
         if budget.spent is None:
             raise
-    for i, first in enumerate(matched):
-        if any(_Ranges(first.entries).overlaps(second) for second in matched[i + 1:]):
-            warnings.append("startup routines disagree about the RAM they initialize; nothing is applied from them")
-            matched = []
-            break
-    # Entry by entry: aliased symbol families can split one routine's ranges across two symbol tables.
-    symbol_keys = {_range_key(e) for t in symbol_tables for e in t.entries}
+    # Tables read from startup code (copy loops, and section tables found from code) must not disagree; ranges the
+    # symbols name are left out here (the symbols win over them below).
+    startup = matched + (sections if from_code else [])
+    if _disagree(startup, symbol_keys):
+        warnings.append("startup routines disagree about the RAM they initialize; nothing is applied from them")
+        matched = []
+        sections = [] if from_code else sections
     symbol_ranges = _Ranges(e for t in symbol_tables for e in t.entries)
     other_ranges = _Ranges(e for t in others for e in t.entries)
     kept: List[InitTable] = []

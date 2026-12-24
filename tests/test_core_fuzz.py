@@ -38,7 +38,7 @@ from ram_init_recover.core.reader import ByteReader
 from test_core_elf import build_elf
 
 ITERATIONS = 2400
-#: CPU seconds per target: a CPU-time algorithmic-regression guard, not a benchmark.
+#: CPU seconds per target.
 SECONDS_PER_TARGET = 60.0
 #: No single input may use more CPU time (the inputs are a few KiB; this catches blow-ups, not slowness).
 SECONDS_PER_INPUT = 1.0
@@ -79,7 +79,7 @@ def mutate(rng: random.Random, data: bytes, focus: tuple = ()) -> bytes:
 
 def _run(target: Callable[[random.Random], object], seed: int) -> None:
     rng = random.Random(seed)
-    # CPU time, not wall-clock: a CPU-time algorithmic-regression guard that load on the machine cannot trip.
+    # CPU time, which load on the machine does not inflate (see the module docstring)
     started = time.process_time()
     for _ in range(ITERATIONS):
         began = time.process_time()

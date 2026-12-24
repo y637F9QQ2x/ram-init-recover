@@ -33,7 +33,7 @@ BASE = 0x08000000
 #: CPU seconds allowed between two cancellation polls, and from a cancel request to the end of the analysis.
 POLL_GAP = 1.0
 
-#: CPU seconds each case must finish well inside (a CPU-time algorithmic-regression guard, not a benchmark).
+#: CPU seconds each case must finish well inside.
 BOUND = 30.0
 
 
@@ -209,7 +209,7 @@ def test_floods_finish_with_the_default_budget_and_poll_often(name):
     image = FLOODS[name]()
     polls = []
 
-    # CPU time throughout: a CPU-time algorithmic-regression guard on the work between polls, not a benchmark.
+    # CPU time throughout, so the gaps between polls measure the analysis' own work
     def should_cancel():
         polls.append(time.process_time())
         return False
@@ -234,7 +234,7 @@ def test_floods_stop_soon_after_a_cancel_request(name):
 
     def should_cancel():
         if len(count) // 2 <= 0:
-            asked.append(time.process_time())  # CPU time: a CPU-time regression guard, not a benchmark
+            asked.append(time.process_time())  # CPU time
             return True
         count.pop()
         return False
@@ -342,7 +342,7 @@ def test_walked_tables_of_other_data_are_not_init_tables(build):
 def test_many_entry_symbols_are_capped_in_linear_time():
     fw = fwgen.gnu_firmware(order="st_new")
     starts = list(range(0x30000000, 0x30000000 + 4 * 40000, 4)) + [fw.labels["Reset_Handler"]]
-    started = time.process_time()  # CPU time: a CPU-time algorithmic-regression guard, not a benchmark
+    started = time.process_time()  # CPU time
     recovery = _analyze(fw.image(), symbols={"_start": starts, "Region$$Table$$Base": list(range(200000))})
     elapsed = time.process_time() - started
     if os.environ.get("RAM_INIT_RECOVER_PERF") == "1":  # opt-in: timing bounds are machine-dependent

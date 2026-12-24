@@ -371,7 +371,7 @@ def test_types_printed_with_hex_counts_are_the_same_type():
 
 
 
-# --------------------------------------------------------------------------- hardening review
+# --------------------------------------------------------------------------- raw views, sections, types, ELF load images and removal without state
 
 
 def test_a_raw_view_is_named_as_such_first():

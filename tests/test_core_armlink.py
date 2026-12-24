@@ -71,7 +71,7 @@ def test_every_kind_decodes():
     assert table.entries[3].data is None and table.entries[1].packed_size == len(lzenc.encode_a(DATA))
     assert table.entries[0].entry_addr == labels["table"] and table.entries[4].entry_addr == labels["table"] + 64
     assert table.applicable == 4 and table.base == labels["table"] and not table.partial
-    # the load data of the three payloads is not contiguous with this layout's padding-free order? It is: no warning
+    # the load data of the three payloads is contiguous in this padding-free layout, so no warning is raised
     assert not [w for w in table.warnings if "entry 1" in w]
 
 

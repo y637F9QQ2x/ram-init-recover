@@ -311,7 +311,7 @@ def test_unused_helpers():
     assert data == b"\x70\x47"
 
 
-# --------------------------------------------------------------------------- GNU copies, Thumb handlers, scanned tables, ELF destinations and budgets
+# --------------------------------------------------------------------------- GNU copies, scans, ELF and budgets
 
 
 @pytest.mark.parametrize("seed", [5, 7, 11])

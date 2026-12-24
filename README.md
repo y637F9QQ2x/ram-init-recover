@@ -2,9 +2,9 @@
 
 RAM Init Recovery is a Binary Ninja plugin that rebuilds the RAM the startup code of Arm firmware fills before
 `main()`. On microcontroller and baseband firmware the initial values of `.data` live in flash, often compressed,
-and the startup code copies them into RAM and clears `.bss`. In a raw image, until that copy is replayed, RAM globals
-have no value in the view, and tables that live in `.data`, such as USB descriptors or configuration structures, sit
-only at their flash load address, where no code refers to them.
+and the startup code copies them into RAM and clears `.bss`. In a raw image, until that copy is replayed, RAM
+globals have no value in the view, and tables that live in `.data`, such as USB descriptors or configuration
+structures, sit only at their flash load address, where no code refers to them.
 
 The plugin finds the init data statically, decodes it and creates one memory region per table entry: the bytes
 for copied and decompressed entries, a zero fill for zero-init entries. Each region gets a section, a tag and a
@@ -13,17 +13,17 @@ visible in the linear view and can be typed, and pointers stored in initialized 
 
 ## Features
 
-- Arm Compiler (armlink) scatter-load tables between `Region$$Table$$Base` and `Region$$Table$$Limit` hold
-  16-byte entries (load address, execution address, size, handler). The plugin decodes entries with copy, zero-init
-  and null handlers and both RW data compression formats (format A of `__decompress1`/`__scatterload_decompress`, format B of
-  `__decompress2`/`__scatterload_decompress2`). The table is found from its symbols or, in raw images, by scanning
-  for the table bounds that `__scatterload` keeps in its literal pool (absolute or relative to the pool), when
-  code loads those bounds and then calls through each entry.
+- Arm Compiler (armlink) scatter-load tables between `Region$$Table$$Base` and `Region$$Table$$Limit` hold 16-byte
+  entries (load address, execution address, size, handler). The plugin decodes entries with copy, zero-init and
+  null handlers and both RW data compression formats (format A of `__decompress1`/`__scatterload_decompress`,
+  format B of `__decompress2`/`__scatterload_decompress2`). The table is found from its symbols or, in raw images,
+  by scanning for the table bounds that `__scatterload` keeps in its literal pool (absolute or relative to the
+  pool), when code loads those bounds and then calls through each entry.
 - IAR ILINK `__iar_data_init3` tables hold records of `__iar_zero_init3` (size and destination pairs) and
   `__iar_copy_init3` (size, source offset and destination triples). They are recognized by routine name or,
   without names, by the shape of the records.
-- For GNU/newlib startup code, the ranges of the `.data` copy and `.bss` fill come from the linker-script symbols of ST-style
-  scripts (`_sidata`, `_sdata`, `_edata`, `_sbss`, `_ebss`), CMSIS and Nordic scripts (`__etext`,
+- For GNU/newlib startup code, the ranges of the `.data` copy and `.bss` fill come from the linker-script symbols
+  of ST-style scripts (`_sidata`, `_sdata`, `_edata`, `_sbss`, `_ebss`), CMSIS and Nordic scripts (`__etext`,
   `__data_start__`, `__data_end__`, `__bss_start__`, `__bss_end__`), the Rust `cortex-m-rt` script (`__sidata`,
   `__sdata`, `__edata`, `__sbss`, `__ebss`) and Microchip (Atmel) ASF scripts (`_etext`, `_srelocate`,
   `_erelocate`, `_szero`, `_ezero`), or from the reset handler's literal loads (`.bss` cleared after or before
@@ -32,9 +32,9 @@ visible in the linear view and can be typed, and pointers stored in initialized 
   `{destination, count}` records, between `__copy_table_start__`/`__copy_table_end__` and
   `__zero_table_start__`/`__zero_table_end__` (CMSIS `__cmsis_start` and the CMSIS device startup files) or
   between `__data_section_table`/`__data_section_table_end` and `__bss_section_table`/`__bss_section_table_end`
-  (MCUXpresso `ResetISR`). They are read from their symbols or from the reset handler's literal loads of the
-  table bounds. Word counts (CMSIS 5.6 and later) and byte sizes (older CMSIS startup files, NXP) are told apart by the records;
-  a table that fits both readings is reported, not applied.
+  (MCUXpresso `ResetISR`). They are read from their symbols or from the reset handler's literal loads of the table
+  bounds. Word counts (CMSIS 5.6 and later) and byte sizes (older CMSIS startup files, NXP) are told apart by the
+  records; a table that fits both readings is reported, not applied.
 - In ELF and AXF files, segments that load at another address than they execute are read from the file at
   their load address, so the startup code's copies and compressed data can be followed. A destination the file
   already fills is skipped when it holds the same bytes (report status `backed`) and replaced when it holds
@@ -120,44 +120,43 @@ recovery = task.recovery  # None when the view was refused (the log says why)
 1. The file-backed part of every segment is read in 1 MiB windows. The plugin's own regions from earlier runs
    are cut out, so recovered RAM is never mistaken for flash. In an ELF or AXF file, the windows also cover the
    load image of each segment that executes elsewhere.
-2. `Region$$Table$$Base`/`Region$$Table$$Limit` symbols name the table directly. Without
-   them, every pair of adjacent 4-aligned words is tried as absolute table bounds and as bounds relative to the
-   pair's own address. A candidate becomes an armlink table only if every entry is structurally sound (its
-   handler is code, its destination is word aligned, a copy's source is word aligned and in the file), at least
-   one handler is recognized by its name or as a zero-init or decompression routine, and executable code loads
-   the pair PC-relative and then loads each entry's handler word and calls through it, as `__scatterload` does.
-   It becomes an IAR table only if the whole record walk decodes, ends exactly at the limit within 32 records,
-   no two items write the same RAM, and code loads the pair and calls through a register. A candidate that
-   decodes both ways is reported as ambiguous and not applied. An armlink entry or an IAR record body is
-   checked once per scan, however many candidates share it, and the work is bounded by a budget.
-3. A routine named `__scatterload_copy`, `__scatterload_zeroinit`,
-   `__scatterload_null`, `__decompress1`, `__decompress2` (or one of their aliases), `__iar_zero_init3` or
-   `__iar_copy_init3` is classified by its name. Other armlink handlers are classified from their first 40
-   instructions: word loads through `r0` and word stores through `r1` make a copy, a zeroed register stored
-   through `r1` a zero-init, byte loads through `r0` with a mask of 7 format A and with a mask of 3 format B
-   (`AND` with an immediate, a register holding the constant, or an `LSLS`/`LSRS` pair), a leading `BX LR` a null
-   handler. A copy, zero-init or decompression routine must also loop and advance its pointers; a single load
-   and store is not a copy routine. Anything else is reported as unrecognized. On Cortex-M (a `thumb2`
-   platform, or a vector table at the start of the image) code is decoded as Thumb; otherwise a handler the A32
-   rules do not recognize is also read as Thumb.
-4. Copies read their source; compressed entries are decoded with strict checks (no zero literal
-   count, no back-reference to before the output, exact output size) and an output limit; IAR destinations with
-   bit 0 set are relative to the static base (R9) and are only reported.
+2. `Region$$Table$$Base`/`Region$$Table$$Limit` symbols name the table directly. Without them, every pair of
+   adjacent 4-aligned words is tried as absolute table bounds and as bounds relative to the pair's own address. A
+   candidate becomes an armlink table only if every entry is structurally sound (its handler is code, its
+   destination is word aligned, a copy's source is word aligned and in the file), at least one handler is
+   recognized by its name or as a zero-init or decompression routine, and executable code loads the pair
+   PC-relative and then loads each entry's handler word and calls through it, as `__scatterload` does. It becomes
+   an IAR table only if the whole record walk decodes, ends exactly at the limit within 32 records, no two items
+   write the same RAM, and code loads the pair and calls through a register. A candidate that decodes both ways is
+   reported as ambiguous and not applied. An armlink entry or an IAR record body is checked once per scan, however
+   many candidates share it, and the work is bounded by a budget.
+3. A routine named `__scatterload_copy`, `__scatterload_zeroinit`, `__scatterload_null`, `__decompress1`,
+   `__decompress2` (or one of their aliases), `__iar_zero_init3` or `__iar_copy_init3` is classified by its name.
+   Other armlink handlers are classified from their first 40 instructions: word loads through `r0` and word stores
+   through `r1` make a copy, a zeroed register stored through `r1` a zero-init, byte loads through `r0` with a
+   mask of 7 format A and with a mask of 3 format B (`AND` with an immediate, a register holding the constant, or
+   an `LSLS`/`LSRS` pair), a leading `BX LR` a null handler. A copy, zero-init or decompression routine must also
+   loop and advance its pointers; a single load and store is not a copy routine. Anything else is reported as
+   unrecognized. On Cortex-M (a `thumb2` platform, or a vector table at the start of the image) code is decoded as
+   Thumb; otherwise a handler the A32 rules do not recognize is also read as Thumb.
+4. Copies read their source; compressed entries are decoded with strict checks (no zero literal count, no
+   back-reference to before the output, exact output size) and an output limit; IAR destinations with bit 0 set
+   are relative to the static base (R9) and are only reported.
 5. For GNU startup code, the linker symbols name the ranges directly. The reset handler (the entry point,
    `Reset_Handler`, `_start` or the vector table's reset vector) is read for three consecutive literal loads
-   holding one address in the file and two RAM addresses (the `.data` copy) with two RAM addresses after or
-   before them (the `.bss` fill). With a vector table, the main `.data` and `.bss` ranges must lie below the
-   initial stack pointer, or (the stack below the static data, as Knurling's `flip-link` links Rust firmware)
-   `.data` must start at the initial stack pointer (within 8 bytes) and `.bss` lie above it; further copies (data
-   for CCM or ITCM) may lie anywhere outside the file. A copy that fits only when the stack pointer is ignored is
-   reported, not applied. Loads that fit more than one reading are reported, not applied, and startup code that
-   writes RAM a table found otherwise also writes is reported and not used. CMSIS and NXP section tables are read
-   from their symbols or, if those are missing, from two literal loads bounding 12-byte records followed by the
-   bounds of 8-byte records; a table read from code must lie in the file, hold at least one copy and one zero
-   record, copy from the file to word-aligned RAM outside the file and outside the peripheral and system address
-   ranges, and write each byte at most once. Each table is read with word counts and with byte sizes (a byte size must be a multiple
-   of 4); when both fit, linker symbols naming one of the ranges decide, otherwise the table is reported as
-   ambiguous. Ranges the `.data`/`.bss` symbols already name are applied once.
+   holding one address in the file and two RAM addresses (the `.data` copy) with two RAM addresses after or before
+   them (the `.bss` fill). With a vector table, the main `.data` and `.bss` ranges must lie below the initial
+   stack pointer, or (the stack below the static data, as Knurling's `flip-link` links Rust firmware) `.data` must
+   start at the initial stack pointer (within 8 bytes) and `.bss` lie above it; further copies (data for CCM or
+   ITCM) may lie anywhere outside the file. A copy that fits only when the stack pointer is ignored is reported,
+   not applied. Loads that fit more than one reading are reported, not applied, and startup code that writes RAM a
+   table found otherwise also writes is reported and not used. CMSIS and NXP section tables are read from their
+   symbols or, if those are missing, from two literal loads bounding 12-byte records followed by the bounds of
+   8-byte records; a table read from code must lie in the file, hold at least one copy and one zero record, copy
+   from the file to word-aligned RAM outside the file and outside the peripheral and system address ranges, and
+   write each byte at most once. Each table is read with word counts and with byte sizes (a byte size must be a
+   multiple of 4); when both fit, linker symbols naming one of the ranges decide, otherwise the table is reported
+   as ambiguous. Ranges the `.data`/`.bss` symbols already name are applied once.
 6. The plugin applies one memory region per applicable entry, in the order the startup code runs them; where two
    entries write the same RAM, the later one wins, as at run time, and the report lists the overlap.
 

@@ -2,9 +2,9 @@
 
 RAM Init Recovery is a Binary Ninja plugin that rebuilds the RAM the startup code of Arm firmware fills before
 `main()`. On microcontroller and baseband firmware the initial values of `.data` live in flash, often compressed,
-and the startup code copies them into RAM and clears `.bss`. Until that copy is replayed, RAM globals have no
-value in the view, and tables that live in `.data`, such as USB descriptors or configuration structures, sit only
-at their flash load address (possibly compressed), where no code refers to them.
+and the startup code copies them into RAM and clears `.bss`. In a raw image, until that copy is replayed, RAM globals
+have no value in the view, and tables that live in `.data`, such as USB descriptors or configuration structures, sit
+only at their flash load address, where no code refers to them.
 
 The plugin finds the init data statically, decodes it and creates one memory region per table entry: the bytes
 for copied and decompressed entries, a zero fill for zero-init entries. Each region gets a section, a tag and a
@@ -14,15 +14,15 @@ visible in the linear view and can be typed, and pointers stored in initialized 
 ## Features
 
 - Arm Compiler (armlink) scatter-load tables between `Region$$Table$$Base` and `Region$$Table$$Limit` hold
-  16-byte entries (load address, execution address, size, handler). The plugin decodes copy, zero-init and null
-  handlers and both RW data compression formats (format A of `__decompress1`/`__scatterload_decompress`, format B of
+  16-byte entries (load address, execution address, size, handler). The plugin decodes entries with copy, zero-init
+  and null handlers and both RW data compression formats (format A of `__decompress1`/`__scatterload_decompress`, format B of
   `__decompress2`/`__scatterload_decompress2`). The table is found from its symbols or, in raw images, by scanning
   for the table bounds that `__scatterload` keeps in its literal pool (absolute or relative to the pool), when
   code loads those bounds and then calls through each entry.
 - IAR ILINK `__iar_data_init3` tables hold records of `__iar_zero_init3` (size and destination pairs) and
   `__iar_copy_init3` (size, source offset and destination triples). They are recognized by routine name or,
   without names, by the shape of the records.
-- For GNU/newlib startup code, the `.data` copy and `.bss` fill come from the linker-script symbols of ST-style
+- For GNU/newlib startup code, the ranges of the `.data` copy and `.bss` fill come from the linker-script symbols of ST-style
   scripts (`_sidata`, `_sdata`, `_edata`, `_sbss`, `_ebss`), CMSIS and Nordic scripts (`__etext`,
   `__data_start__`, `__data_end__`, `__bss_start__`, `__bss_end__`), the Rust `cortex-m-rt` script (`__sidata`,
   `__sdata`, `__edata`, `__sbss`, `__ebss`) and Microchip (Atmel) ASF scripts (`_etext`, `_srelocate`,

@@ -1,9 +1,10 @@
 # RAM Init Recovery
 
-A Binary Ninja plugin that rebuilds the RAM the startup code of Arm firmware fills before `main()`. On
-microcontroller and baseband firmware the initial values of `.data` live in flash, often compressed, and the
-startup code copies them into RAM and clears `.bss`. Until that copy is replayed, every RAM global reads as
-unknown and tables such as USB descriptors or configuration structures cannot be found at all.
+RAM Init Recovery is a Binary Ninja plugin that rebuilds the RAM the startup code of Arm firmware fills before
+`main()`. On microcontroller and baseband firmware the initial values of `.data` live in flash, often compressed,
+and the startup code copies them into RAM and clears `.bss`. Until that copy is replayed, RAM globals have no
+value in the view, and tables that live in `.data`, such as USB descriptors or configuration structures, sit only
+at their flash load address (possibly compressed), where no code refers to them.
 
 The plugin finds the init data statically, decodes it and creates one memory region per table entry: the bytes
 for copied and decompressed entries, a zero fill for zero-init entries. Each region gets a section, a tag and a
@@ -12,32 +13,32 @@ visible in the linear view and can be typed, and pointers stored in initialized 
 
 ## Features
 
-- **Arm Compiler (armlink) scatter-load tables** between `Region$$Table$$Base` and `Region$$Table$$Limit`:
-  16-byte entries (load address, execution address, size, handler) with copy, zero-init and null handlers and
-  both RW data compression formats (format A of `__decompress1`/`__scatterload_decompress`, format B of
+- Arm Compiler (armlink) scatter-load tables between `Region$$Table$$Base` and `Region$$Table$$Limit` hold
+  16-byte entries (load address, execution address, size, handler). The plugin decodes copy, zero-init and null
+  handlers and both RW data compression formats (format A of `__decompress1`/`__scatterload_decompress`, format B of
   `__decompress2`/`__scatterload_decompress2`). The table is found from its symbols or, in raw images, by scanning
   for the table bounds that `__scatterload` keeps in its literal pool (absolute or relative to the pool), when
   code loads those bounds and then calls through each entry.
-- **IAR ILINK `__iar_data_init3` tables**: records of `__iar_zero_init3` (size and destination pairs) and
-  `__iar_copy_init3` (size, source offset and destination triples), recognized by routine name or, without
-  names, by the shape of the records.
-- **GNU/newlib startup**: the `.data` copy and `.bss` fill named by the linker-script symbols of ST-style
+- IAR ILINK `__iar_data_init3` tables hold records of `__iar_zero_init3` (size and destination pairs) and
+  `__iar_copy_init3` (size, source offset and destination triples). They are recognized by routine name or,
+  without names, by the shape of the records.
+- For GNU/newlib startup code, the `.data` copy and `.bss` fill come from the linker-script symbols of ST-style
   scripts (`_sidata`, `_sdata`, `_edata`, `_sbss`, `_ebss`), CMSIS and Nordic scripts (`__etext`,
   `__data_start__`, `__data_end__`, `__bss_start__`, `__bss_end__`), the Rust `cortex-m-rt` script (`__sidata`,
   `__sdata`, `__edata`, `__sbss`, `__ebss`) and Microchip (Atmel) ASF scripts (`_etext`, `_srelocate`,
   `_erelocate`, `_szero`, `_ezero`), or from the reset handler's literal loads (`.bss` cleared after or before
   `.data`, an empty `.data`, and the stack placed below `.data` as Knurling's `flip-link` does).
-- **CMSIS copy and zero tables and the NXP global section table**: the `{source, destination, count}` and
-  `{destination, count}` records between `__copy_table_start__`/`__copy_table_end__` and
-  `__zero_table_start__`/`__zero_table_end__` (CMSIS `__cmsis_start` and the CMSIS device startup files), and
+- CMSIS copy and zero tables and the NXP global section table hold `{source, destination, count}` and
+  `{destination, count}` records, between `__copy_table_start__`/`__copy_table_end__` and
+  `__zero_table_start__`/`__zero_table_end__` (CMSIS `__cmsis_start` and the CMSIS device startup files) or
   between `__data_section_table`/`__data_section_table_end` and `__bss_section_table`/`__bss_section_table_end`
-  (MCUXpresso `ResetISR`), from their symbols or from the reset handler's literal loads of the table bounds. Word
-  counts (CMSIS 5.6 and later) and byte sizes (older CMSIS startup files, NXP) are told apart by the records;
+  (MCUXpresso `ResetISR`). They are read from their symbols or from the reset handler's literal loads of the
+  table bounds. Word counts (CMSIS 5.6 and later) and byte sizes (older CMSIS startup files, NXP) are told apart by the records;
   a table that fits both readings is reported, not applied.
-- **ELF and AXF files**: segments that load at another address than they execute are read from the file at
-  their load address, so the startup code's copies and compressed data can be followed; a destination the file
-  already fills is skipped when it holds the same bytes and replaced when it holds others (the compressed stream
-  of an image built with RW data compression).
+- In ELF and AXF files, segments that load at another address than they execute are read from the file at
+  their load address, so the startup code's copies and compressed data can be followed. A destination the file
+  already fills is skipped when it holds the same bytes (report status `backed`) and replaced when it holds
+  others (the compressed stream of an image built with RW data compression).
 - Init routines without symbols are recognized from their instructions (Thumb-2, ARMv6-M Thumb, where masks are
   taken with shift pairs, and A32 code); the table and the routines it recognizes this way are named and typed
   (`ScatterloadEntry`, `IarInitRecord`). A type of that name the view already has is used when it has the same
@@ -62,8 +63,7 @@ its core: `thumb2` for Cortex-M, `armv7` for Cortex-A and Cortex-R. Then use the
 `Plugins > RAM Init Recovery`:
 
 - `Plugins > RAM Init Recovery > Recover RAM Init`: finds and decodes the init tables and startup loops and
-  creates the RAM regions. Running it again replaces the regions of the earlier run (its own regions are never
-  read as flash).
+  creates the RAM regions. Running it again replaces the regions of the earlier run.
 - `Plugins > RAM Init Recovery > Show Report (No Changes)`: shows what Recover RAM Init would create, without
   changing the view.
 - `Plugins > RAM Init Recovery > Decode Table in Selection` (range context menu): reads the selected bytes as an
@@ -117,10 +117,10 @@ recovery = task.recovery  # None when the view was refused (the log says why)
 
 ## How it works
 
-1. **Read the view.** The file-backed part of every segment is read in 1 MiB windows. The plugin's own regions
-   from earlier runs are cut out, so recovered RAM is never mistaken for flash. For an ELF or AXF file, the
-   load images of segments that execute elsewhere are read from the file and placed at their load addresses.
-2. **Find the tables.** `Region$$Table$$Base`/`Region$$Table$$Limit` symbols name the table directly. Without
+1. The file-backed part of every segment is read in 1 MiB windows. The plugin's own regions from earlier runs
+   are cut out, so recovered RAM is never mistaken for flash. In an ELF or AXF file, the windows also cover the
+   load image of each segment that executes elsewhere.
+2. `Region$$Table$$Base`/`Region$$Table$$Limit` symbols name the table directly. Without
    them, every pair of adjacent 4-aligned words is tried as absolute table bounds and as bounds relative to the
    pair's own address. A candidate becomes an armlink table only if every entry is structurally sound (its
    handler is code, its destination is word aligned, a copy's source is word aligned and in the file), at least
@@ -130,7 +130,7 @@ recovery = task.recovery  # None when the view was refused (the log says why)
    no two items write the same RAM, and code loads the pair and calls through a register. A candidate that
    decodes both ways is reported as ambiguous and not applied. An armlink entry or an IAR record body is
    checked once per scan, however many candidates share it, and the work is bounded by a budget.
-3. **Classify the handlers.** A routine named `__scatterload_copy`, `__scatterload_zeroinit`,
+3. A routine named `__scatterload_copy`, `__scatterload_zeroinit`,
    `__scatterload_null`, `__decompress1`, `__decompress2` (or one of their aliases), `__iar_zero_init3` or
    `__iar_copy_init3` is classified by its name. Other armlink handlers are classified from their first 40
    instructions: word loads through `r0` and word stores through `r1` make a copy, a zeroed register stored
@@ -140,10 +140,10 @@ recovery = task.recovery  # None when the view was refused (the log says why)
    and store is not a copy routine. Anything else is reported as unrecognized. On Cortex-M (a `thumb2`
    platform, or a vector table at the start of the image) code is decoded as Thumb; otherwise a handler the A32
    rules do not recognize is also read as Thumb.
-4. **Decode.** Copies read their source; compressed entries are decoded with strict checks (no zero literal
+4. Copies read their source; compressed entries are decoded with strict checks (no zero literal
    count, no back-reference to before the output, exact output size) and an output limit; IAR destinations with
    bit 0 set are relative to the static base (R9) and are only reported.
-5. **GNU startup.** The linker symbols name the ranges directly. The reset handler (the entry point,
+5. For GNU startup code, the linker symbols name the ranges directly. The reset handler (the entry point,
    `Reset_Handler`, `_start` or the vector table's reset vector) is read for three consecutive literal loads
    holding one address in the file and two RAM addresses (the `.data` copy) with two RAM addresses after or
    before them (the `.bss` fill). With a vector table, the main `.data` and `.bss` ranges must lie below the
@@ -152,13 +152,13 @@ recovery = task.recovery  # None when the view was refused (the log says why)
    for CCM or ITCM) may lie anywhere outside the file. A copy that fits only when the stack pointer is ignored is
    reported, not applied. Loads that fit more than one reading are reported, not applied, and startup code that
    writes RAM a table found otherwise also writes is reported and not used. CMSIS and NXP section tables are read
-   from their symbols or, without them, from two literal loads bounding 12-byte records followed by the bounds
-   of 8-byte records; a table read from code must lie in the file, hold at least one copy and one zero record,
-   copy from the file to word-aligned RAM outside the file (not the peripheral or system address ranges) and
-   write no byte twice. Each table is read with word counts and with byte sizes (a byte size must be a multiple
+   from their symbols or, if those are missing, from two literal loads bounding 12-byte records followed by the
+   bounds of 8-byte records; a table read from code must lie in the file, hold at least one copy and one zero
+   record, copy from the file to word-aligned RAM outside the file and outside the peripheral and system address
+   ranges, and write each byte at most once. Each table is read with word counts and with byte sizes (a byte size must be a multiple
    of 4); when both fit, linker symbols naming one of the ranges decide, otherwise the table is reported as
    ambiguous. Ranges the `.data`/`.bss` symbols already name are applied once.
-6. **Apply.** One memory region per applicable entry, in the order the startup code runs them; where two
+6. The plugin applies one memory region per applicable entry, in the order the startup code runs them; where two
    entries write the same RAM, the later one wins, as at run time, and the report lists the overlap.
 
 ## Settings
@@ -204,7 +204,6 @@ Under `Settings > RAM Init Recovery`:
   with a hint. Name the routine with its library name (for example `__scatterload_copy`) and run the command
   again. A table found by the scan needs at least one handler recognized as a zero-init or decompression
   routine (or by name), and the code that walks it.
-- In ELF/AXF files, destinations the file already fills with the same bytes are skipped (status `backed`).
 - A raw image is scanned up to 256 MiB, with budgets on the candidate anchors, the entries and records checked
   and the bytes decoded; zero fills are applied up to 1 GiB in all. The report says when a budget stopped the
   search, and the linker symbols and startup code are still read after a scan budget ran out.
@@ -236,7 +235,7 @@ No code from these projects is used; this implementation follows the public Arm 
 ## Development
 
 The core in `ram_init_recover/core/` uses only the Python standard library and never imports Binary Ninja. The
-tests replace Binary Ninja with a stub of its Python API (`tests/fake_binaryninja`), so no Binary Ninja
+tests replace Binary Ninja with a stand-in for its Python API (`tests/fake_binaryninja`), so no Binary Ninja
 installation is needed:
 
 ```
@@ -260,7 +259,7 @@ are skipped unless an environment variable turns them on:
 |---|---|
 | `RAM_INIT_RECOVER_SAMPLES` | A directory of `<name>.bin` images (or ELF files: `.elf`, `.axf`, `.out`) with `<name>.json` sidecars (base address of a `.bin`, platform, optional symbols and every RAM range the startup code writes, with its SHA-256): checks that exactly these ranges are recovered with these bytes. Prepare the sidecars locally from a map file or a build without data compression; do not commit images. |
 | `RAM_INIT_RECOVER_PERF` | `1`: times a full analysis of a 64 MiB synthetic image, and asserts the CPU-time bounds of the hostile-input floods (total time, time between two cancellation polls and from a cancel request to the stop) and of the fuzz tests. Without it the 64 MiB timing is skipped, and the hostile-input and fuzz tests still run and check their results. |
-| `BN_PYTHON_API` | Binary Ninja's `python` directory: the API conformance test compares the stub with its sources (the usual install locations are tried without it). |
+| `BN_PYTHON_API` | Binary Ninja's `python` directory: the API conformance test compares the stand-in with its sources (the usual install locations are tried without it). |
 
 ## License
 
